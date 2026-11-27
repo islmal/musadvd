@@ -583,7 +583,10 @@ mod linux {
             // O_NONBLOCK: the sr driver refuses a plain open while the tray is empty or open.
             let file = OpenOptions::new().read(true).write(true).custom_flags(libc::O_NONBLOCK).open(device).map_err(|e| {
                 BurnError::Backend(if e.kind() == std::io::ErrorKind::PermissionDenied {
-                    format!("{device}: permission denied (add the user to the 'cdrom' or 'optical' group)")
+                    format!(
+                        "{device}: permission denied. Add your user to the drive's group ('cdrom' on Debian/Ubuntu, \
+                         'optical' on Arch/Fedora): `sudo usermod -aG <group> $USER`, then log out and back in."
+                    )
                 } else {
                     format!("{device} could not be opened: {e}")
                 })

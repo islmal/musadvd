@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- **growisofs/xorriso fallback on Linux**: burning and erasing a DVD-RW always use MusaDVD's own MMC writer over `SG_IO`. The `.deb` no longer recommends `xorriso`/`dvd+rw-tools` and the AUR package drops them as optional dependencies. A drive the user may not open now stops with an error that names the `cdrom`/`optical` group to join.
+
 ## [1.6.0] - 2026-11-25
 
 ### Added

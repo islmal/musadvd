@@ -109,7 +109,7 @@ Prebuilt packages are published automatically on [GitHub Releases](https://githu
 ### Linux (Any Distro — AppImage or Portable)
 
 1. Install runtime dependencies:
-   - **Debian/Ubuntu/Mint:** `sudo apt install ffmpeg` (optional fallback burners: `xorriso dvd+rw-tools`)
+   - **Debian/Ubuntu/Mint:** `sudo apt install ffmpeg`
    - **Fedora:** `sudo dnf install ffmpeg` *(with RPM Fusion enabled)*
    - **Arch Linux:** `sudo pacman -S ffmpeg`
 2. Add your user to the optical drive group (`cdrom` on Debian/Ubuntu/Fedora, `optical` on Arch) and re-login.
@@ -124,9 +124,9 @@ Prebuilt packages are published automatically on [GitHub Releases](https://githu
    The self-updater replaces the AppImage in place, so the symlink keeps working.
 
 Burning is native on Linux too: the main window's burn step and **Burn Studio** talk to the drive
-directly over `SG_IO` (`/dev/srN`, needs the optical drive group from step 2). `xorriso` /
-`dvd+rw-tools` are only a fallback when the drive cannot be opened that way, and to erase a used
-DVD-RW.
+directly over `SG_IO` (`/dev/srN`, needs the optical drive group from step 2), including erasing
+a used DVD-RW. No external burning tools are needed; without the group the burn stops with a
+"permission denied" error that names the group to join.
 
 ### Arch Linux (AUR / PKGBUILD)
 

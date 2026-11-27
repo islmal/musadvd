@@ -526,8 +526,7 @@ fn burn_dispatch(
             });
         }
     }
-    // CliBurner only burns files; sources (Discovery zeros, streamed builds) go straight through
-    // MMC over SG_IO.
+    // MMC over SG_IO with the Burn Studio write settings (the system burner uses the defaults).
     #[cfg(target_os = "linux")]
     let r = {
         let t = super::spti::SgIoTransport::open(&drive.id)?;

@@ -6,8 +6,7 @@
         "bundleMediaFramework": true
       },
       "deb": {
-        "depends": ["ffmpeg", "gstreamer1.0-libav", "gstreamer1.0-plugins-good", "gstreamer1.0-plugins-bad"],
-        "recommends": ["xorriso", "dvd+rw-tools"]
+        "depends": ["ffmpeg", "gstreamer1.0-libav", "gstreamer1.0-plugins-good", "gstreamer1.0-plugins-bad"]
       }
     }
   }

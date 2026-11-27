@@ -344,7 +344,7 @@ menu, `GPR16+` per-title streams, `GPR4000/4001` global audio/subtitle. DVD glob
 - **Backends:** Windows `windows.rs` (IMAPI2: `IDiscMaster2`, `IDiscRecorder2`,
   `IDiscFormat2Data`, default) or `mmcwrite.rs` direct MMC over SPTI (`io.backend = direct`); Linux
   `unix.rs` native MMC over SG_IO (`SgIoTransport`, `/dev/srN` opened `O_NONBLOCK`, needs the
-  `cdrom`/`optical` group), growisofs/xorriso only as fallback. All MMC goes through
+  `cdrom`/`optical` group; no external burning tools). All MMC goes through
   `spti::ScsiTransport`. macOS unsupported.
 - **Media detection:** `probe_media` → `MediaInfo { media_type, physical, blank, rewritable,
   writable, free_sectors, total_sectors, speeds, layer_break_supported }`. Direct-write profiles
