@@ -2320,6 +2320,12 @@ fn append_intro_graph(
         let scale = intro.end * fps_f64 / (intro.frames - 1) as f64;
         format!("min(t*{scale:.6}\\,{:.6})", intro.end)
     };
+    let t_expr_geq = if intro.frames < 2 {
+        format!("{:.6}", intro.end)
+    } else {
+        let scale = intro.end * fps_f64 / (intro.frames - 1) as f64;
+        format!("min(T*{scale:.6}\\,{:.6})", intro.end)
+    };
     if let Some([r, g, b]) = intro.fill_rgb {
         f.push(format!("color=c=0x{r:02X}{g:02X}{b:02X}:s={fw}x{fh}:r={rate}:d={intro_d},format=yuv420p,setsar=1[intro0]"));
     } else {
@@ -2334,6 +2340,7 @@ fn append_intro_graph(
         let (w_expr, w_const) = lerp_expr(&sp.keys, sp.rect.2, &t_expr, |e| e.w);
         let (h_expr, h_const) = lerp_expr(&sp.keys, sp.rect.3, &t_expr, |e| e.h);
         let (op_expr, op_const) = lerp_expr(&sp.keys, sp.opacity as f64, &t_expr, |e| e.opacity as f64);
+        let (op_expr_geq, _) = lerp_expr(&sp.keys, sp.opacity as f64, &t_expr_geq, |e| e.opacity as f64);
 
         if w_const && h_const && op_const {
             let w_val = sp.keys.first().map_or(sp.rect.2, |e| e.w);
@@ -2363,7 +2370,7 @@ fn append_intro_graph(
             chain.push_str(&format!(",scale=w='max(1\\,round({w_expr}))':h='max(1\\,round({h_expr}))':eval=frame:flags=bilinear"));
         }
         if !op_const {
-            chain.push_str(&format!(",format=rgba,geq=r='r(X\\,Y)':g='g(X\\,Y)':b='b(X\\,Y)':a='alpha(X\\,Y)*clip({op_expr}\\,0\\,1)'"));
+            chain.push_str(&format!(",format=rgba,geq=r='r(X\\,Y)':g='g(X\\,Y)':b='b(X\\,Y)':a='alpha(X\\,Y)*clip({op_expr_geq}\\,0\\,1)'"));
         } else {
             let op_val = sp.keys.first().map_or(sp.opacity, |e| e.opacity).clamp(0.0, 1.0);
             if op_val < 0.996 {
