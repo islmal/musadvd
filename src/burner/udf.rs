@@ -28,7 +28,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -426,8 +426,8 @@ fn file_md5(f: &ImageFile) -> Result<[u8; 16], ImageError> {
     match &f.data {
         Some(d) => h.update(d),
         None => {
-            let mut src = File::open(&f.source).map_err(io(&f.source))?;
-            let mut buf = vec![0u8; 1 << 20];
+            let mut src = BufReader::with_capacity(1 << 22, File::open(&f.source).map_err(io(&f.source))?);
+            let mut buf = vec![0u8; 1 << 22];
             loop {
                 let n = src.read(&mut buf).map_err(io(&f.source))?;
                 if n == 0 {
@@ -1104,7 +1104,7 @@ pub fn write_image(
     progress: impl FnMut(f64),
 ) -> Result<(), ImageError> {
     let file = File::create(output).map_err(io(output))?;
-    write_to(plan, BufWriter::with_capacity(4 << 20, file), output, ts, cancel, progress)
+    write_to(plan, BufWriter::with_capacity(1 << 22, file), output, ts, cancel, progress)
 }
 
 /// Writes the planned image to any sink, strictly front to back (so it can feed a pipe).
@@ -1325,7 +1325,7 @@ pub fn write_to<W: Write>(
     // ---- File data ------------------------------------------------------------------------------
     let total_bytes: u64 = plan.files.iter().filter(|f| !f.is_duplicate()).map(|f| f.size).sum::<u64>().max(1);
     let mut copied = 0u64;
-    let mut buf = vec![0u8; 1 << 20];
+    let mut buf = vec![0u8; 1 << 22];
     for f in plan.files.iter().filter(|f| !f.is_duplicate()) {
         w.zeros_until(f.lba)?;
         match &f.data {
@@ -1334,7 +1334,7 @@ pub fn write_to<W: Write>(
                 copied += f.size;
             }
             None => {
-                let mut src = File::open(&f.source).map_err(io(&f.source))?;
+                let mut src = BufReader::with_capacity(1 << 22, File::open(&f.source).map_err(io(&f.source))?);
                 let (mut left, mut offset) = (f.size, 0u64);
                 while left > 0 {
                     if cancel.load(Ordering::Relaxed) {

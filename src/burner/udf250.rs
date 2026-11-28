@@ -27,7 +27,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -450,7 +450,7 @@ pub fn write_bd_image(
     progress: impl FnMut(f64),
 ) -> Result<(), ImageError> {
     let file = File::create(output).map_err(io(output))?;
-    write_bd_to(plan, BufWriter::with_capacity(4 << 20, file), output, ts, cancel, progress)
+    write_bd_to(plan, BufWriter::with_capacity(1 << 22, file), output, ts, cancel, progress)
 }
 
 /// Writes the planned image to any sink, strictly front to back (so it can feed a pipe).
@@ -615,14 +615,14 @@ pub fn write_bd_to<W: Write>(
 
     let total_bytes: u64 = plan.nodes.iter().map(|n| n.size).sum::<u64>().max(1);
     let mut copied = 0u64;
-    let mut buf = vec![0u8; 1 << 20];
+    let mut buf = vec![0u8; 1 << 22];
     for &i in &plan.order {
         let f = &plan.nodes[i];
         if f.dir || f.size == 0 {
             continue;
         }
         w.zeros_until(p + f.data)?;
-        let mut src = File::open(&f.source).map_err(io(&f.source))?;
+        let mut src = BufReader::with_capacity(1 << 22, File::open(&f.source).map_err(io(&f.source))?);
         let (mut left, mut offset) = (f.size, 0u64);
         while left > 0 {
             if cancel.load(Ordering::Relaxed) {
