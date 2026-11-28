@@ -2269,7 +2269,8 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
     let video_ts_work = dvd_dest.join("VIDEO_TS");
     std::fs::create_dir_all(&video_ts_work).at(&video_ts_work)?;
     std::fs::create_dir_all(dvd_dest.join("AUDIO_TS")).at(&dvd_dest)?;
-    let jobs: Vec<Job<(Vec<(TitleReport, Option<&'static str>)>, crate::dvd_mux::PreMuxedTitleset)>> = groups
+    type TitlesetEncodeOutput = (Vec<(TitleReport, Option<&'static str>)>, crate::dvd_mux::PreMuxedTitleset);
+    let jobs: Vec<Job<TitlesetEncodeOutput>> = groups
         .iter()
         .enumerate()
         .map(|(ts_idx, g)| {
