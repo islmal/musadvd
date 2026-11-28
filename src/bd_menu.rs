@@ -737,22 +737,10 @@ fn render_page(d: &Draw, p: RenderPageParams<'_>) -> Result<BdPage, LayoutError>
     let canvas = layout.canvas;
     let (fw, fh) = (frame.width, frame.height);
     let mut warnings = Vec::new();
-    let mut layers: Vec<MenuLayer> = Vec::new();
-    let mut current: Option<RgbaImage> = None;
-    let mut layer_no = 0;
-    let mut flush = |current: &mut Option<RgbaImage>, layers: &mut Vec<MenuLayer>| -> Result<(), LayoutError> {
-        if let Some(img) = current.take() {
-            let path = out_dir.join(format!("{prefix}_l{layer_no}.png"));
-            layer_no += 1;
-            img.save(&path).map_err(|e| io_err(&path, &e))?;
-            layers.push(MenuLayer::Image(path));
-        }
-        Ok(())
-    };
+    let mut stack = crate::layout::LayerStack::new(fw, fh);
     let alpha = (layout.highlight.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
 
     let mut sprites: Vec<Sprite> = Vec::new();
-    let mut slots: Vec<usize> = Vec::new();
     let mut pending: Vec<Pending> = Vec::new();
     let mut indicators: Vec<Indicator> = Vec::new();
     for (n, e) in menu.elements.iter().enumerate() {
@@ -773,7 +761,7 @@ fn render_page(d: &Draw, p: RenderPageParams<'_>) -> Result<BdPage, LayoutError>
                 let (img, cov) = draw_text_element(c, w, h, canvas, frame);
                 let (img, rx, ry) = rotate_rgba(img, e.rotation, frame.pixel_aspect, (x, y));
                 let (rw, rh) = img.dimensions();
-                menu::blit(current.get_or_insert_with(|| RgbaImage::new(fw, fh)), &img, rx, ry, opacity);
+                stack.draw(&img, rx, ry, opacity);
                 if d.intro && visible {
                     sprites.push(sprite(Pixels::Image(img), rx, ry, rw, rh));
                 }
@@ -791,7 +779,7 @@ fn render_page(d: &Draw, p: RenderPageParams<'_>) -> Result<BdPage, LayoutError>
                 }
                 let (img, rx, ry) = rotate_rgba(fitted, e.rotation, frame.pixel_aspect, (x, y));
                 let (rw, rh) = img.dimensions();
-                menu::blit(current.get_or_insert_with(|| RgbaImage::new(fw, fh)), &img, rx, ry, opacity);
+                stack.draw(&img, rx, ry, opacity);
                 if d.intro && visible {
                     sprites.push(sprite(Pixels::Image(img), rx, ry, rw, rh));
                 }
@@ -802,7 +790,7 @@ fn render_page(d: &Draw, p: RenderPageParams<'_>) -> Result<BdPage, LayoutError>
                 let cov = icon_coverage(&raw);
                 let (img, rx, ry) = rotate_rgba(raw, e.rotation, frame.pixel_aspect, (x, y));
                 let (rw, rh) = img.dimensions();
-                menu::blit(current.get_or_insert_with(|| RgbaImage::new(fw, fh)), &img, rx, ry, opacity);
+                stack.draw(&img, rx, ry, opacity);
                 if d.intro && visible {
                     sprites.push(sprite(Pixels::Image(img), rx, ry, rw, rh));
                 }
@@ -813,19 +801,14 @@ fn render_page(d: &Draw, p: RenderPageParams<'_>) -> Result<BdPage, LayoutError>
                 let raw = rect_image(fill, rect_border(border_color, border_width, canvas, frame, w, h), w, h, 255);
                 let (img, rx, ry) = rotate_rgba(raw, e.rotation, frame.pixel_aspect, (x, y));
                 let (rw, rh) = img.dimensions();
-                menu::blit(current.get_or_insert_with(|| RgbaImage::new(fw, fh)), &img, rx, ry, opacity);
+                stack.draw(&img, rx, ry, opacity);
                 if d.intro && visible {
                     sprites.push(sprite(Pixels::Image(img), rx, ry, rw, rh));
                 }
             }
             Content::Video { title, start_secs, fit, path } => {
                 let vid_rot = video_rotation_deg(e.rotation).unwrap_or(0);
-                flush(&mut current, &mut layers)?;
-                if d.intro && visible {
-                    sprites.push(sprite(Pixels::Slot { index: slots.len(), width: w, height: h }, x, y, w, h));
-                    slots.push(layers.len());
-                }
-                layers.push(MenuLayer::Video {
+                let layer = MenuLayer::Video {
                     clip: video_clip(d.titles, *title, *start_secs, path.as_ref()),
                     x: x.max(0) as u32,
                     y: y.max(0) as u32,
@@ -834,7 +817,10 @@ fn render_page(d: &Draw, p: RenderPageParams<'_>) -> Result<BdPage, LayoutError>
                     rotation: vid_rot,
                     fit: *fit,
                     opacity: e.opacity,
-                });
+                };
+                if let Some(slot_idx) = stack.push_video(layer, x, y, w, h, d.intro && visible) {
+                    sprites.push(sprite(Pixels::Slot { index: slot_idx, width: w, height: h }, x, y, w, h));
+                }
             }
         }
         if let Some(target) = e.indicator_for.as_deref() {
@@ -862,7 +848,7 @@ fn render_page(d: &Draw, p: RenderPageParams<'_>) -> Result<BdPage, LayoutError>
             element: n,
         });
     }
-    flush(&mut current, &mut layers)?;
+    let (layers, mut slots) = stack.finish(out_dir, prefix)?;
     merge_indicators(layout, menu, &mut pending, indicators, alpha, &mut warnings);
 
     // The intro: whole frames, ending where the loop (mark 1, IG composition) starts.

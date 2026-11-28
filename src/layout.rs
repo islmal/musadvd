@@ -2011,28 +2011,125 @@ struct RenderCustomPageParams<'a> {
     default_secs: f64,
 }
 
+#[derive(Clone, Copy)]
+struct RectBox {
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+}
+
+impl RectBox {
+    fn new(x: i64, y: i64, w: u32, h: u32) -> Self {
+        Self { x, y, w: w as i64, h: h as i64 }
+    }
+    fn intersects(self, o: Self) -> bool {
+        self.x < o.x + o.w && o.x < self.x + self.w && self.y < o.y + o.h && o.y < self.y + self.h
+    }
+}
+
+enum BuiltLayer {
+    Image { img: RgbaImage, rects: Vec<RectBox> },
+    Video { layer: MenuLayer, rect: RectBox, intro_slot: bool },
+}
+
+/// Accumulates menu layers while collapsing non-overlapping static PNG layers across video slots
+/// without changing z-order, so ffmpeg runs fewer `overlay` passes per frame.
+pub(crate) struct LayerStack {
+    fw: u32,
+    fh: u32,
+    layers: Vec<BuiltLayer>,
+    slot_count: usize,
+}
+
+impl LayerStack {
+    pub(crate) fn new(fw: u32, fh: u32) -> Self {
+        Self { fw, fh, layers: Vec::new(), slot_count: 0 }
+    }
+
+    pub(crate) fn draw(&mut self, img: &RgbaImage, rx: i64, ry: i64, opacity: u8) {
+        if opacity == 0 {
+            return;
+        }
+        let r = RectBox::new(rx, ry, img.width(), img.height());
+        let mut best_img: Option<usize> = None;
+        let mut idx = self.layers.len();
+        while idx > 0 {
+            match &self.layers[idx - 1] {
+                BuiltLayer::Video { rect, .. } => {
+                    if rect.intersects(r) {
+                        break;
+                    }
+                    idx -= 1;
+                }
+                BuiltLayer::Image { rects, .. } => {
+                    best_img = Some(idx - 1);
+                    if rects.iter().any(|sr| sr.intersects(r)) {
+                        break;
+                    }
+                    idx -= 1;
+                }
+            }
+        }
+        if let Some(k) = best_img {
+            if let BuiltLayer::Image { img: dst, rects } = &mut self.layers[k] {
+                menu::blit(dst, img, rx, ry, opacity);
+                rects.push(r);
+            }
+        } else {
+            let mut dst = RgbaImage::new(self.fw, self.fh);
+            menu::blit(&mut dst, img, rx, ry, opacity);
+            self.layers.push(BuiltLayer::Image { img: dst, rects: vec![r] });
+        }
+    }
+
+    pub(crate) fn push_video(&mut self, layer: MenuLayer, x: i64, y: i64, w: u32, h: u32, intro_slot: bool) -> Option<usize> {
+        let slot_idx = if intro_slot {
+            let i = self.slot_count;
+            self.slot_count += 1;
+            Some(i)
+        } else {
+            None
+        };
+        self.layers.push(BuiltLayer::Video { layer, rect: RectBox::new(x, y, w, h), intro_slot });
+        slot_idx
+    }
+
+    pub(crate) fn finish(self, out_dir: &Path, prefix: &str) -> Result<(Vec<MenuLayer>, Vec<usize>), LayoutError> {
+        let io = |p: &Path, e: &dyn fmt::Display| LayoutError(vec![format!("{}: {e}", p.display())]);
+        let mut out = Vec::with_capacity(self.layers.len());
+        let mut slots = Vec::with_capacity(self.slot_count);
+        let mut layer_no = 0;
+        for b in self.layers {
+            match b {
+                BuiltLayer::Image { img, .. } => {
+                    let path = out_dir.join(format!("{prefix}_l{layer_no}.png"));
+                    layer_no += 1;
+                    img.save(&path).map_err(|e| io(&path, &e))?;
+                    out.push(MenuLayer::Image(path));
+                }
+                BuiltLayer::Video { layer, intro_slot, .. } => {
+                    if intro_slot {
+                        slots.push(out.len());
+                    }
+                    out.push(layer);
+                }
+            }
+        }
+        Ok((out, slots))
+    }
+}
+
 fn render_custom_page(p: RenderCustomPageParams<'_>) -> Result<PageOutput, LayoutError> {
     let RenderCustomPageParams { layout, menu, commands, titles, tv, frame, out_dir, prefix, default_secs } = p;
     let io = |p: &Path, e: &dyn fmt::Display| LayoutError(vec![format!("{}: {e}", p.display())]);
     let (fw, fh) = (frame.width, frame.height);
     let canvas = layout.canvas;
     let mut warnings = Vec::new();
-    let mut layers: Vec<MenuLayer> = Vec::new();
-    let mut current: Option<RgbaImage> = None;
-    let mut layer_no = 0;
-    let mut flush = |current: &mut Option<RgbaImage>, layers: &mut Vec<MenuLayer>| -> Result<(), LayoutError> {
-        if let Some(img) = current.take() {
-            let path = out_dir.join(format!("{prefix}_l{layer_no}.png"));
-            layer_no += 1;
-            img.save(&path).map_err(|e| io(&path, &e))?;
-            layers.push(MenuLayer::Image(path));
-        }
-        Ok(())
-    };
+    let mut stack = LayerStack::new(fw, fh);
 
     let has_intro = layout.animations && menu.intro_secs.is_some_and(|s| s > 0.0);
     let mut sprites: Vec<menu_anim::Sprite> = Vec::new();
-    let mut slots: Vec<usize> = Vec::new();
 
     // Button colours: with one pair, pixel value 1 is the colour and 2 its half-transparent
     // edge (smooth text outlines); with several pairs every pair gets its own value 1..=3.
@@ -2084,7 +2181,7 @@ fn render_custom_page(p: RenderCustomPageParams<'_>) -> Result<PageOutput, Layou
                 let (img, rx, ry) = rotate_rgba(img, e.rotation, pa, (x, y));
                 let (rw, rh) = img.dimensions();
                 if !indicator {
-                    menu::blit(current.get_or_insert_with(|| RgbaImage::new(fw, fh)), &img, rx, ry, opacity);
+                    stack.draw(&img, rx, ry, opacity);
                 }
                 if has_intro && visible {
                     sprites.push(sprite(menu_anim::Pixels::Image(img), rx, ry, rw, rh));
@@ -2103,7 +2200,7 @@ fn render_custom_page(p: RenderCustomPageParams<'_>) -> Result<PageOutput, Layou
                     text_cov = Some((icon_coverage(&img), rx, ry));
                 }
                 if !indicator {
-                    menu::blit(current.get_or_insert_with(|| RgbaImage::new(fw, fh)), &img, rx, ry, opacity);
+                    stack.draw(&img, rx, ry, opacity);
                 }
                 if has_intro && visible {
                     sprites.push(sprite(menu_anim::Pixels::Image(img), rx, ry, rw, rh));
@@ -2116,7 +2213,7 @@ fn render_custom_page(p: RenderCustomPageParams<'_>) -> Result<PageOutput, Layou
                 let (img, rx, ry) = rotate_rgba(raw, e.rotation, pa, (x, y));
                 let (rw, rh) = img.dimensions();
                 if !indicator {
-                    menu::blit(current.get_or_insert_with(|| RgbaImage::new(fw, fh)), &img, rx, ry, opacity);
+                    stack.draw(&img, rx, ry, opacity);
                 }
                 if has_intro && visible {
                     sprites.push(sprite(menu_anim::Pixels::Image(img), rx, ry, rw, rh));
@@ -2132,7 +2229,7 @@ fn render_custom_page(p: RenderCustomPageParams<'_>) -> Result<PageOutput, Layou
                     text_cov = Some((icon_coverage(&img), rx, ry));
                 }
                 if !indicator {
-                    menu::blit(current.get_or_insert_with(|| RgbaImage::new(fw, fh)), &img, rx, ry, opacity);
+                    stack.draw(&img, rx, ry, opacity);
                 }
                 if has_intro && visible {
                     sprites.push(sprite(menu_anim::Pixels::Image(img), rx, ry, rw, rh));
@@ -2140,12 +2237,7 @@ fn render_custom_page(p: RenderCustomPageParams<'_>) -> Result<PageOutput, Layou
             }
             Content::Video { title, start_secs, fit, path } => {
                 let vid_rot = video_rotation_deg(e.rotation).unwrap_or(0);
-                flush(&mut current, &mut layers)?;
-                if has_intro && visible {
-                    sprites.push(sprite(menu_anim::Pixels::Slot { index: slots.len(), width: w, height: h }, x, y, w, h));
-                    slots.push(layers.len());
-                }
-                layers.push(MenuLayer::Video {
+                let layer = MenuLayer::Video {
                     clip: video_clip(titles, *title, *start_secs, path.as_ref()),
                     x: x.max(0) as u32,
                     y: y.max(0) as u32,
@@ -2154,7 +2246,10 @@ fn render_custom_page(p: RenderCustomPageParams<'_>) -> Result<PageOutput, Layou
                     rotation: vid_rot,
                     fit: *fit,
                     opacity: e.opacity,
-                });
+                };
+                if let Some(slot_idx) = stack.push_video(layer, x, y, w, h, has_intro && visible) {
+                    sprites.push(sprite(menu_anim::Pixels::Slot { index: slot_idx, width: w, height: h }, x, y, w, h));
+                }
             }
         }
 
@@ -2208,7 +2303,7 @@ fn render_custom_page(p: RenderCustomPageParams<'_>) -> Result<PageOutput, Layou
             auto_action: e.auto_execute,
         });
     }
-    flush(&mut current, &mut layers)?;
+    let (layers, slots) = stack.finish(out_dir, prefix)?;
     author::compute_navigation(&mut buttons);
     apply_nav_overrides(menu, &mut buttons);
     // After the navigation, so the D-pad routing stays the one Test Remote shows.
@@ -3364,7 +3459,7 @@ mod tests {
         assert_eq!(files.motion_secs, Some(15.0));
         let media = files.custom.as_ref().unwrap();
         assert_eq!(media.background, MenuBackground::Color([0, 0, 0]));
-        assert_eq!(media.layers.len(), 3);
+        assert_eq!(media.layers.len(), 2, "non-overlapping static layers collapse into one PNG");
         assert!(matches!(&media.layers[1], MenuLayer::Video { x: 60, y: 200, width: 300, height: 50, rotation: 90, clip, .. } if clip.start_secs == 42.0));
         let MenuLayer::Image(under) = &media.layers[0] else { panic!() };
         let under = image::open(under).unwrap().to_rgba8();
