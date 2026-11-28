@@ -1214,72 +1214,110 @@ fn pts_jump_worth_warning(audch: i32, delta: i64) -> bool {
     if audch < 32 { delta > 1 } else { delta >= 1024 }
 }
 
-pub fn find_vobus(input_dir: &Path, files: Option<&VobFiles>, set: &mut PgcSet, log: &mut Vec<String>) -> Result<()> {
-    let kind = set.kind;
-    let mut cursect: i32 = 0;
-    let mut fsect: i32 = -1;
-    let mut outnum: i32 = match kind {
-        dvdvm::Domain::Vts => 1,
-        dvdvm::Domain::Vtsm => 0,
-        dvdvm::Domain::Vmgm => -1,
-    };
-    let mut vobid = 0;
-    let mut writer: Option<BufWriter<File>> = None;
-    let mut slide = [255u8; 15];
-    slide[7..].fill(0);
-    let mut crs: Vec<ColorRemap> = vec![ColorRemap::new(); 32];
+/// Per-VOB mutable state during [`VobStreamMuxer`] sector processing.
+struct VobInputState {
+    vnum: usize,
+    inoffset: u64,
+    hadfirstvobu: bool,
+    backoffs: Pts,
+    lastscr: Pts,
+    fill_in_vobus: bool,
+    deferred: [u8; 2048],
+    prevvidsect: i32,
+    vsi: Vscani,
+    mp2hdr: [(i32, [u8; 6]); 8],
+}
 
-    for vnum in 0..set.vg.vobs.len() {
-        let mut hadfirstvobu = false;
-        let (mut backoffs, mut lastscr): (Pts, Pts) = (0, 0);
-        let mut fill_in_vobus = false;
-        let mut got_deferred = false;
-        let mut deferred = [0u8; 2048];
-        let mut prevvidsect: i32 = -1;
-        let mut vsi = Vscani { lastrefsect: false, firstgop: 1, firsttemporal: 0, lastadjust: false };
-        let mut mp2hdr: [(i32, [u8; 6]); 8] = [(0, [0; 6]); 8];
-        for c in crs.iter_mut() {
+impl VobInputState {
+    fn new(vnum: usize) -> Self {
+        Self {
+            vnum,
+            inoffset: 0,
+            hadfirstvobu: false,
+            backoffs: 0,
+            lastscr: 0,
+            fill_in_vobus: false,
+            deferred: [0u8; 2048],
+            prevvidsect: -1,
+            vsi: Vscani { lastrefsect: false, firstgop: 1, firsttemporal: 0, lastadjust: false },
+            mp2hdr: [(0, [0; 6]); 8],
+        }
+    }
+}
+
+/// Sector-by-sector VOB muxer shared by [`find_vobus`] (reading `.mpg` files) and
+/// [`StreamVobSink`] (streaming directly from Phase 2 `ffmpeg`/`spumux`).
+struct VobStreamMuxer {
+    files: Option<VobFiles>,
+    cursect: i32,
+    fsect: i32,
+    outnum: i32,
+    vobid: i32,
+    writer: Option<BufWriter<File>>,
+    slide: [u8; 15],
+    crs: Vec<ColorRemap>,
+    bytes_written: u64,
+}
+
+impl VobStreamMuxer {
+    fn new(kind: dvdvm::Domain, files: Option<VobFiles>) -> Self {
+        let outnum = match kind {
+            dvdvm::Domain::Vts => 1,
+            dvdvm::Domain::Vtsm => 0,
+            dvdvm::Domain::Vmgm => -1,
+        };
+        let mut slide = [255u8; 15];
+        slide[7..].fill(0);
+        Self {
+            files,
+            cursect: 0,
+            fsect: -1,
+            outnum,
+            vobid: 0,
+            writer: None,
+            slide,
+            crs: vec![ColorRemap::new(); 32],
+            bytes_written: 0,
+        }
+    }
+
+    fn begin_vob(&mut self, set: &mut PgcSet, vnum: usize, log: &mut Vec<String>) -> VobInputState {
+        for c in self.crs.iter_mut() {
             *c = ColorRemap::new();
         }
-        vobid += 1;
-        set.vg.vobs[vnum].vobid = vobid;
-        let fname = set.vg.vobs[vnum].fname.clone();
+        self.vobid += 1;
+        set.vg.vobs[vnum].vobid = self.vobid;
+        let fname = &set.vg.vobs[vnum].fname;
         log.push(format!("STAT: Processing {fname}..."));
-        let mut input = io::BufReader::new(File::open(input_dir.join(&fname)).map_err(|e| MuxError(format!("ERR:  cannot open {fname}: {e}")))?);
-        let mut inoffset: u64 = 0;
-        let mut buf = [0u8; 2048];
+        VobInputState::new(vnum)
+    }
 
+    fn feed_sector(&mut self, set: &mut PgcSet, st: &mut VobInputState, mut buf: [u8; 2048], log: &mut Vec<String>) -> Result<()> {
+        let mut is_deferred = false;
         loop {
-            if fsect == MAX_VOB_SECTORS {
-                if let Some(mut w) = writer.take() {
+            if self.fsect == MAX_VOB_SECTORS {
+                if let Some(mut w) = self.writer.take() {
                     w.flush()?;
                 }
-                if outnum <= 0 {
-                    return err(format!("ERR:  Menu VOB reached 1gb at inoffset {inoffset:#x}"));
+                if self.outnum <= 0 {
+                    return err(format!("ERR:  Menu VOB reached 1gb at inoffset {:#x}", st.inoffset));
                 }
-                outnum += 1;
-                fsect = -1;
+                self.outnum += 1;
+                self.fsect = -1;
             }
-            if got_deferred {
-                buf = deferred;
-            } else if let Err(e) = input.read_exact(&mut buf) {
-                if e.kind() == io::ErrorKind::UnexpectedEof {
-                    break;
+            if !is_deferred && buf[14..18] == [0, 0, 1, MPID_PAD] && buf[20..35] == *b"dvdauthor-data\0" {
+                private_data(&buf, st.inoffset, st.vnum, set, &mut self.crs)?;
+                st.inoffset += 2048;
+                return Ok(());
+            }
+            let mut next_deferred = false;
+            if (st.fill_in_vobus || !st.hadfirstvobu) && !is_deferred && has_gop(&buf) {
+                if !st.hadfirstvobu {
+                    log.push(format!("INFO: found video GOP at inoffset {:#x} without a preceding VOBU - creating VOBU", st.inoffset));
                 }
-                return Err(e.into());
-            }
-            if buf[14..18] == [0, 0, 1, MPID_PAD] && buf[20..35] == *b"dvdauthor-data\0" {
-                private_data(&buf, inoffset, vnum, set, &mut crs)?;
-                inoffset += 2048;
-                continue;
-            }
-            if (fill_in_vobus || !hadfirstvobu) && !got_deferred && has_gop(&buf) {
-                if !hadfirstvobu {
-                    log.push(format!("INFO: found video GOP at inoffset {inoffset:#x} without a preceding VOBU - creating VOBU"));
-                }
-                fill_in_vobus = true;
-                deferred = buf;
-                got_deferred = true;
+                st.fill_in_vobus = true;
+                st.deferred = buf;
+                next_deferred = true;
                 buf[41] = MPID_PRIVATE2;
                 buf[42] = 0x03;
                 buf[43] = 0xd4;
@@ -1290,57 +1328,55 @@ pub fn find_vobus(input_dir: &Path, files: Option<&VobFiles>, set: &mut PgcSet, 
                 buf[1028] = 0x03;
                 buf[1029] = 0xfa;
                 buf[1030] = 0x81;
-            } else if got_deferred {
-                got_deferred = false;
             }
             if buf[..4] == [0, 0, 1, MPID_PACK] {
                 let newscr = readscr(&buf[4..]);
-                if hadfirstvobu && newscr == 0 && lastscr > 0 {
-                    backoffs -= lastscr;
-                    log.push(format!("WARN: SCR reset at inoffset {inoffset:#x}. New back offset = {backoffs}"));
-                } else if newscr < lastscr {
-                    return err(format!("ERR:  SCR moves backwards at inoffset {inoffset:#x}, remultiplex input: {newscr} < {lastscr}"));
+                if st.hadfirstvobu && newscr == 0 && st.lastscr > 0 {
+                    st.backoffs -= st.lastscr;
+                    log.push(format!("WARN: SCR reset at inoffset {:#x}. New back offset = {}", st.inoffset, st.backoffs));
+                } else if newscr < st.lastscr {
+                    return err(format!("ERR:  SCR moves backwards at inoffset {:#x}, remultiplex input: {newscr} < {}", st.inoffset, st.lastscr));
                 }
-                lastscr = newscr;
-                if !hadfirstvobu {
-                    backoffs = newscr;
-                }
-            }
-            transpose_ts(&mut buf, -backoffs);
-            if fsect == -1 {
-                fsect = 0;
-                if let Some(f) = files {
-                    writer = Some(BufWriter::with_capacity(16 * 2048, File::create(f.path(outnum))?));
+                st.lastscr = newscr;
+                if !st.hadfirstvobu {
+                    st.backoffs = newscr;
                 }
             }
-            let thisvob = &mut set.vg.vobs[vnum];
+            transpose_ts(&mut buf, -st.backoffs);
+            if self.fsect == -1 {
+                self.fsect = 0;
+                if let Some(f) = &self.files {
+                    self.writer = Some(BufWriter::with_capacity(1 << 22, File::create(f.path(self.outnum))?));
+                }
+            }
+            let thisvob = &mut set.vg.vobs[st.vnum];
             if buf[14..18] == [0, 0, 1, MPID_SYSTEM]
                 && buf[38..42] == [0, 0, 1, MPID_PRIVATE2]
                 && buf[1024..1028] == [0, 0, 1, MPID_PRIVATE2]
             {
                 if !thisvob.vobu.is_empty() {
                     let last = thisvob.vobu.len() - 1;
-                    finishvideoscan(&mut set.vg.vd, &mut slide, &mut thisvob.vobu[last], prevvidsect, &mut vsi);
+                    finishvideoscan(&mut set.vg.vd, &mut self.slide, &mut thisvob.vobu[last], st.prevvidsect, &mut st.vsi);
                 }
-                hadfirstvobu = true;
+                st.hadfirstvobu = true;
                 thisvob.vobu.push(Vobu {
-                    sector: cursect,
-                    fsect,
-                    fnum: outnum,
+                    sector: self.cursect,
+                    fsect: self.fsect,
+                    fnum: self.outnum,
                     firstvideopts: -1,
                     sectdata: buf[..0x26].to_vec(),
                     ..Vobu::default()
                 });
-                vsi.lastrefsect = false;
-                vsi.firstgop = 1;
+                st.vsi.lastrefsect = false;
+                st.vsi.firstgop = 1;
             }
-            if !hadfirstvobu {
-                log.push(format!("WARN: Skipping sector at inoffset {inoffset:#x}, waiting for first VOBU..."));
-                inoffset += 2048;
-                continue;
+            if !st.hadfirstvobu {
+                log.push(format!("WARN: Skipping sector at inoffset {:#x}, waiting for first VOBU...", st.inoffset));
+                st.inoffset += 2048;
+                return Ok(());
             }
             let vi_idx = thisvob.vobu.len() - 1;
-            thisvob.vobu[vi_idx].lastsector = cursect;
+            thisvob.vobu[vi_idx].lastsector = self.cursect;
 
             // Merge a trailing program-end code into a preceding padding packet.
             let (mut i, mut j) = (14usize, -1i32);
@@ -1366,11 +1402,11 @@ pub fn find_vobus(input_dir: &Path, files: Option<&VobFiles>, set: &mut PgcSet, 
             if pack && buf[14 + sysoffs..17 + sysoffs] == [0, 0, 1] && stream == MPID_VIDEO_FIRST {
                 let vi = &mut thisvob.vobu[vi_idx];
                 vi.hasvideo = true;
-                scanvideoframe(&mut set.vg.vd, &mut slide, &mut buf[sysoffs..], vi, cursect, prevvidsect, &mut vsi);
+                scanvideoframe(&mut set.vg.vd, &mut self.slide, &mut buf[sysoffs..], vi, self.cursect, st.prevvidsect, &mut st.vsi);
                 if buf[21 + sysoffs] & 128 != 0 && vi.firstvideopts == -1 {
                     vi.firstvideopts = readpts(&buf[23 + sysoffs..]);
                 }
-                prevvidsect = cursect;
+                st.prevvidsect = self.cursect;
             }
             if pack && buf[14 + sysoffs..17 + sysoffs] == [0, 0, 1] && ((stream & 0xf8) == 0xc0 || stream == MPID_PRIVATE1) {
                 let (mut pts0, mut pts1, mut backpts1): (Pts, Pts, Pts) = (0, 0, 0);
@@ -1401,7 +1437,7 @@ pub fn find_vobus(input_dir: &Path, files: Option<&VobFiles>, set: &mut PgcSet, 
                     let len = (endop - dptr) as i32;
                     let index = (stream & 7) as usize;
                     audch = 8 | index as i32;
-                    let h = &mut mp2hdr[index];
+                    let h = &mut st.mp2hdr[index];
                     h.1[3..6].copy_from_slice(&buf[dptr..dptr + 3]);
                     while h.0 + 4 <= len {
                         let hdr: [u8; 4] = if h.0 < 0 {
@@ -1435,10 +1471,10 @@ pub fn find_vobus(input_dir: &Path, files: Option<&VobFiles>, set: &mut PgcSet, 
                     pts0 = readpts(&buf[23 + sysoffs..]);
                     pts1 += pts0;
                 } else if pts1 > 0 {
-                    log.push(format!("WARN: Audio channel {audch} contains sync headers at inoffset {inoffset:#x} but has no PTS."));
+                    log.push(format!("WARN: Audio channel {audch} contains sync headers at inoffset {:#x} but has no PTS.", st.inoffset));
                 }
                 if !(0..64).contains(&audch) {
-                    log.push(format!("WARN: Invalid audio channel {audch} at inoffset {inoffset:#x}"));
+                    log.push(format!("WARN: Invalid audio channel {audch} at inoffset {:#x}", st.inoffset));
                 } else if haspts {
                     let ach = &mut thisvob.audch[audch as usize];
                     if let Some(prev) = ach.audpts.last_mut() {
@@ -1450,57 +1486,261 @@ pub fn find_vobus(input_dir: &Path, files: Option<&VobFiles>, set: &mut PgcSet, 
                         if prev.pts[1] < pts0 {
                             if audch < 32 {
                                 if pts_jump_worth_warning(audch, pts0 - prev.pts[1]) {
-                                    log.push(format!("WARN: Discontinuity of {} in audio channel {audch} at inoffset {inoffset:#x}; please remultiplex input.", pts0 - prev.pts[1]));
+                                    log.push(format!("WARN: Discontinuity of {} in audio channel {audch} at inoffset {:#x}; please remultiplex input.", pts0 - prev.pts[1], st.inoffset));
                                 }
                                 prev.pts[1] = pts0;
                             }
                         } else if prev.pts[1] > pts0 {
                             if pts_jump_worth_warning(audch, prev.pts[1] - pts0) {
-                                log.push(format!("WARN: pts for channel {audch} moves backwards by {} at inoffset {inoffset:#x}; please remultiplex input.", prev.pts[1] - pts0));
+                                log.push(format!("WARN: pts for channel {audch} moves backwards by {} at inoffset {:#x}; please remultiplex input.", prev.pts[1] - pts0, st.inoffset));
                             }
                             prev.pts[1] = pts0;
                         }
                     }
-                    ach.audpts.push(AudPts { pts: [pts0, pts1], asect: cursect });
+                    ach.audpts.push(AudPts { pts: [pts0, pts1], asect: self.cursect });
                 }
             }
             if pack && buf[14 + sysoffs..17 + sysoffs] == [0, 0, 1] && stream == MPID_PRIVATE1 {
                 let mut dptr = buf[22 + sysoffs] as usize + 23 + sysoffs;
                 let ml = r2(&buf[18..]) as usize + 20 + sysoffs;
-                let st = buf[dptr] as usize;
+                let st_id = buf[dptr] as usize;
                 dptr += 1;
-                if st & 0xe0 == 0x20 {
+                if st_id & 0xe0 == 0x20 {
                     let pgc = thisvob.pgc;
                     let colors = &mut set.pgcs[pgc].colors;
-                    if let Some(last) = thisvob.audch[st].audpts.last_mut() {
+                    if let Some(last) = thisvob.audch[st_id].audpts.last_mut() {
                         let end = ml.min(2048);
-                        crs[st & 31].process(colors, &mut buf[dptr..end], &mut last.pts[1])?;
+                        self.crs[st_id & 31].process(colors, &mut buf[dptr..end], &mut last.pts[1])?;
                     }
                 }
             }
-            if let Some(w) = writer.as_mut() {
+            if let Some(w) = self.writer.as_mut() {
                 w.write_all(&buf)?;
+                self.bytes_written += 2048;
             }
-            cursect += 1;
-            fsect += 1;
-            inoffset += 2048;
+            self.cursect += 1;
+            self.fsect += 1;
+            if next_deferred {
+                buf = st.deferred;
+                is_deferred = true;
+                continue;
+            }
+            st.inoffset += 2048;
+            break;
         }
+        Ok(())
+    }
 
-        let thisvob = &mut set.vg.vobs[vnum];
+    fn end_vob(&mut self, set: &mut PgcSet, st: &VobInputState, log: &mut Vec<String>) -> Result<()> {
+        let thisvob = &mut set.vg.vobs[st.vnum];
         if !thisvob.vobu.is_empty() {
             let last = thisvob.vobu.len() - 1;
-            finishvideoscan(&mut set.vg.vd, &mut slide, &mut thisvob.vobu[last], prevvidsect, &mut vsi);
+            finishvideoscan(&mut set.vg.vd, &mut self.slide, &mut thisvob.vobu[last], st.prevvidsect, &mut st.vsi.clone());
             let vd = set.vg.vd;
-            finish_vob_timing(&vd, thisvob, inoffset, log)?;
+            finish_vob_timing(&vd, thisvob, st.inoffset, log)?;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, set: &PgcSet) -> Result<()> {
+        if let Some(mut w) = self.writer.take() {
+            w.flush()?;
+        }
+        if set.vg.vobs.iter().all(|v| v.vobu.is_empty()) {
+            return err("ERR:  no VOBUs found.");
+        }
+        Ok(())
+    }
+}
+
+/// Pre-muxed titleset state produced during Phase 2 streaming, consumed by
+/// `author::author_dvd_with_premuxed` in Phase 3 so `.mpg` files need not be written and re-read.
+#[derive(Debug, Clone)]
+pub struct PreMuxedTitleset {
+    pub set: PgcSet,
+    pub log: Vec<String>,
+    pub bytes_written: u64,
+}
+
+/// Accumulates Phase 2 streams for one titleset directly into `VTS_xx_1.VOB`..`VTS_xx_n.VOB`.
+pub struct StreamVobSession {
+    muxer: VobStreamMuxer,
+    set: PgcSet,
+    log: Vec<String>,
+}
+
+impl StreamVobSession {
+    /// Starts a streaming mux session for one titleset (`Vts`) with `vob_names` (e.g. `["t01.mpg"]`),
+    /// `pal`, `wide`, and output `files` (`VTS_xx`).
+    pub fn new(files: VobFiles, vob_names: &[String], pal: bool, wide: bool) -> Self {
+        let mut set = PgcSet::new(dvdvm::Domain::Vts);
+        set.vg.vd.set_format(pal);
+        set.vg.vd.set_aspect(wide);
+        if wide {
+            set.vg.vd.vwidescreen = VW_NOPANSCAN;
+        }
+        set.pgcs.push(Pgc::new());
+        for name in vob_names {
+            set.vg.vobs.push(Vob::new(name, 0));
+        }
+        Self {
+            muxer: VobStreamMuxer::new(dvdvm::Domain::Vts, Some(files)),
+            set,
+            log: Vec::new(),
         }
     }
-    if let Some(mut w) = writer.take() {
-        w.flush()?;
+
+    /// Returns a `std::io::Write` sink for VOB `vnum` (`0..vob_names.len()`).
+    pub fn vob_sink(&mut self, vnum: usize) -> StreamVobSink<'_> {
+        let st = self.muxer.begin_vob(&mut self.set, vnum, &mut self.log);
+        StreamVobSink { session: self, st, partial: [0u8; 2048], partial_len: 0 }
     }
-    if set.vg.vobs.iter().all(|v| v.vobu.is_empty()) {
-        return err("ERR:  no VOBUs found.");
+
+    /// Flushes the VOB writer and returns the [`PreMuxedTitleset`] for Phase 3.
+    pub fn finish(mut self) -> Result<PreMuxedTitleset> {
+        self.muxer.finish(&self.set)?;
+        Ok(PreMuxedTitleset { set: self.set, log: self.log, bytes_written: self.muxer.bytes_written })
     }
-    Ok(())
+}
+
+/// `std::io::Write` sink for one VOB in a [`StreamVobSession`], buffering into 2048-byte sectors.
+pub struct StreamVobSink<'a> {
+    session: &'a mut StreamVobSession,
+    st: VobInputState,
+    partial: [u8; 2048],
+    partial_len: usize,
+}
+
+impl StreamVobSink<'_> {
+    /// Finishes scanning this VOB (call after the upstream writer closes).
+    pub fn finish(self) -> Result<()> {
+        self.session.muxer.end_vob(&mut self.session.set, &self.st, &mut self.session.log)
+    }
+}
+
+impl io::Write for StreamVobSink<'_> {
+    fn write(&mut self, mut data: &[u8]) -> io::Result<usize> {
+        let total = data.len();
+        while !data.is_empty() {
+            if self.partial_len == 0 && data.len() >= 2048 {
+                let sector: [u8; 2048] = data[..2048].try_into().expect("2048");
+                self.session
+                    .muxer
+                    .feed_sector(&mut self.session.set, &mut self.st, sector, &mut self.session.log)
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                data = &data[2048..];
+            } else {
+                let take = (2048 - self.partial_len).min(data.len());
+                self.partial[self.partial_len..self.partial_len + take].copy_from_slice(&data[..take]);
+                self.partial_len += take;
+                data = &data[take..];
+                if self.partial_len == 2048 {
+                    self.partial_len = 0;
+                    self.session
+                        .muxer
+                        .feed_sector(&mut self.session.set, &mut self.st, self.partial, &mut self.session.log)
+                        .map_err(|e| io::Error::other(e.to_string()))?;
+                }
+            }
+        }
+        Ok(total)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Owned `std::io::Write` wrapper around [`StreamVobSession`] for `'static` blocking tasks
+/// (e.g. `Toolchain::ffmpeg_spumux_pipeline_to_sink`).
+pub struct OwnedStreamVobSink {
+    session: std::sync::Arc<std::sync::Mutex<Option<StreamVobSession>>>,
+    st: Option<VobInputState>,
+    partial: [u8; 2048],
+    partial_len: usize,
+}
+
+impl OwnedStreamVobSink {
+    pub fn new(session: std::sync::Arc<std::sync::Mutex<Option<StreamVobSession>>>, vnum: usize) -> Result<Self> {
+        let mut guard = session.lock().map_err(|_| MuxError("stream session poisoned".into()))?;
+        let s = guard.as_mut().ok_or_else(|| MuxError("stream session already finished".into()))?;
+        let st = s.muxer.begin_vob(&mut s.set, vnum, &mut s.log);
+        drop(guard);
+        Ok(Self { session, st: Some(st), partial: [0u8; 2048], partial_len: 0 })
+    }
+
+    pub fn finish_vob(&mut self) -> Result<()> {
+        if let Some(st) = self.st.take() {
+            let mut guard = self.session.lock().map_err(|_| MuxError("stream session poisoned".into()))?;
+            let s = guard.as_mut().ok_or_else(|| MuxError("stream session already finished".into()))?;
+            s.muxer.end_vob(&mut s.set, &st, &mut s.log)?;
+        }
+        Ok(())
+    }
+}
+
+impl io::Write for OwnedStreamVobSink {
+    fn write(&mut self, mut data: &[u8]) -> io::Result<usize> {
+        let total = data.len();
+        let mut guard = self.session.lock().map_err(|_| io::Error::other("stream session poisoned"))?;
+        let s = guard.as_mut().ok_or_else(|| io::Error::other("stream session already finished"))?;
+        let st = self.st.as_mut().ok_or_else(|| io::Error::other("VOB already finished"))?;
+        while !data.is_empty() {
+            if self.partial_len == 0 && data.len() >= 2048 {
+                let sector: [u8; 2048] = data[..2048].try_into().expect("2048");
+                s.muxer
+                    .feed_sector(&mut s.set, st, sector, &mut s.log)
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                data = &data[2048..];
+            } else {
+                let take = (2048 - self.partial_len).min(data.len());
+                self.partial[self.partial_len..self.partial_len + take].copy_from_slice(&data[..take]);
+                self.partial_len += take;
+                data = &data[take..];
+                if self.partial_len == 2048 {
+                    self.partial_len = 0;
+                    s.muxer
+                        .feed_sector(&mut s.set, st, self.partial, &mut s.log)
+                        .map_err(|e| io::Error::other(e.to_string()))?;
+                }
+            }
+        }
+        Ok(total)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.finish_vob().map_err(|e| io::Error::other(e.to_string()))
+    }
+}
+
+impl Drop for OwnedStreamVobSink {
+    fn drop(&mut self) {
+        if self.st.is_some() {
+            let _ = self.finish_vob();
+        }
+    }
+}
+
+pub fn find_vobus(input_dir: &Path, files: Option<&VobFiles>, set: &mut PgcSet, log: &mut Vec<String>) -> Result<()> {
+    let mut muxer = VobStreamMuxer::new(set.kind, files.cloned());
+    for vnum in 0..set.vg.vobs.len() {
+        let mut st = muxer.begin_vob(set, vnum, log);
+        let fname = set.vg.vobs[vnum].fname.clone();
+        let mut input = io::BufReader::with_capacity(
+            1 << 20,
+            File::open(input_dir.join(&fname)).map_err(|e| MuxError(format!("ERR:  cannot open {fname}: {e}")))?,
+        );
+        let mut buf = [0u8; 2048];
+        loop {
+            match input.read_exact(&mut buf) {
+                Ok(()) => muxer.feed_sector(set, &mut st, buf, log)?,
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        muxer.end_vob(set, &st, log)?;
+    }
+    muxer.finish(set)
 }
 
 /// Consumes a `dvdauthor-data` sector from spumux (colour table, button colours and geometry).
@@ -2339,5 +2579,79 @@ mod tests {
         // 18th color closest to Y = 150 (index 15)
         cr.newcolors[2] = COLOR_UNUSED | (148 << 16) | 0x8080;
         assert_eq!(cr.remapcolor(&mut colors, 2).unwrap(), 15);
+    }
+
+    #[test]
+    fn stream_vob_session_matches_find_vobus_byte_for_byte() {
+        use std::io::Write;
+        // Build a minimal 2-sector MPEG-PS VOBU: NAV pack + video pack with sequence/GOP/picture.
+        let mut mpg = vec![0u8; 4096];
+        // Sector 0: Pack header + System header + PCI/DSI Private2.
+        mpg[0..4].copy_from_slice(&[0, 0, 1, MPID_PACK]);
+        mpg[4] = 0x44; // MPEG-2 SCR = 0
+        mpg[14..18].copy_from_slice(&[0, 0, 1, MPID_SYSTEM]);
+        w2(&mut mpg[18..], 18);
+        mpg[38..42].copy_from_slice(&[0, 0, 1, MPID_PRIVATE2]);
+        w2(&mut mpg[42..], 0x3d4);
+        mpg[1024..1028].copy_from_slice(&[0, 0, 1, MPID_PRIVATE2]);
+        w2(&mut mpg[1028..], 0x3fa);
+        // Sector 1: Pack header + video PES with seq header (720x576 4:3 25fps) + GOP + I-frame.
+        let s1 = &mut mpg[2048..4096];
+        s1[0..4].copy_from_slice(&[0, 0, 1, MPID_PACK]);
+        s1[4] = 0x44;
+        s1[14..18].copy_from_slice(&[0, 0, 1, MPID_VIDEO_FIRST]);
+        w2(&mut s1[18..], 2048 - 20);
+        s1[21] = 0x80; // PTS present
+        s1[22] = 5;
+        s1[23] = 0x21;
+        writepts(&mut s1[23..], 45_000);
+        // Sequence header at offset 28: 720x576, aspect=2 (4:3), fps=3 (25fps)
+        s1[28..32].copy_from_slice(&[0, 0, 1, 0xb3]);
+        s1[32] = 0x2d; // 720 >> 4
+        s1[33] = 0x02; // (720 & 0xf) << 4 | (576 >> 8)
+        s1[34] = 0x40; // 576 & 0xff
+        s1[35] = 0x23; // aspect 2, fps 3
+        // GOP header + Picture header (I-frame)
+        s1[40..44].copy_from_slice(&[0, 0, 1, 0xb8]);
+        s1[48..52].copy_from_slice(&[0, 0, 1, 0x00]);
+        s1[53] = 0x08; // I-frame (coding type 1)
+
+        let dir = std::env::temp_dir().join(format!("cx_stream_vob_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("ref")).unwrap();
+        std::fs::create_dir_all(dir.join("stream")).unwrap();
+        std::fs::write(dir.join("t01.mpg"), &mpg).unwrap();
+
+        // Reference: find_vobus
+        let mut ref_set = PgcSet::new(dvdvm::Domain::Vts);
+        ref_set.vg.vd.set_format(true);
+        ref_set.vg.vd.set_aspect(false);
+        ref_set.pgcs.push(Pgc::new());
+        ref_set.vg.vobs.push(Vob::new("t01.mpg", 0));
+        let ref_files = VobFiles { dir: dir.join("ref"), base: "VTS_01".into(), single: false };
+        let mut ref_log = Vec::new();
+        find_vobus(&dir, Some(&ref_files), &mut ref_set, &mut ref_log).unwrap();
+
+        // Streaming: StreamVobSession fed in odd 777-byte chunks
+        let stream_files = VobFiles { dir: dir.join("stream"), base: "VTS_01".into(), single: false };
+        let mut session = StreamVobSession::new(stream_files, &["t01.mpg".into()], true, false);
+        {
+            let mut sink = session.vob_sink(0);
+            for chunk in mpg.chunks(777) {
+                sink.write_all(chunk).unwrap();
+            }
+            sink.finish().unwrap();
+        }
+        let pm = session.finish().unwrap();
+
+        assert_eq!(pm.bytes_written, 4096);
+        assert_eq!(pm.log, ref_log);
+        assert_eq!(pm.set.vg.vd, ref_set.vg.vd);
+        assert_eq!(pm.set.vg.vobs[0].vobu.len(), ref_set.vg.vobs[0].vobu.len());
+        assert_eq!(
+            std::fs::read(dir.join("stream/VTS_01_1.VOB")).unwrap(),
+            std::fs::read(dir.join("ref/VTS_01_1.VOB")).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

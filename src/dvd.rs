@@ -34,7 +34,7 @@ use crate::menu::{self, page_by_style, MenuError, MenuPageFiles, RenderOptions, 
 use crate::probe::{self, language_matches, MediaInfo, ProbeError, SubtitleKind, TrackLabelMode};
 pub use crate::probe::{ExternalSubtitle, EXTERNAL_SUB_SOURCE_BASE};
 use crate::template::{Page, Template};
-use crate::tools::{ProcessPriority, RawStream, ToolError, Toolchain};
+use crate::tools::{ProcessPriority, ToolError, Toolchain};
 
 /// DVD-Video limits per title.
 pub const MAX_AUDIO_STREAMS: usize = 8;
@@ -1241,6 +1241,68 @@ fn output_fps(tv: TvStandard) -> f64 {
     }
 }
 
+/// RAII guard removing the temporary directory holding intro sprite PNGs once the ffmpeg job ends.
+pub(crate) struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Converts a [`menu_anim::Intro`] into an [`encoder::IntroFilter`] for in-graph ffmpeg compositing.
+/// Any [`menu_anim::Pixels::Image`] sprites are written as PNGs into a temporary directory outside
+/// `work` and removed when the returned [`TempDirGuard`] is dropped.
+pub(crate) fn build_intro_filter(
+    intro: &menu_anim::Intro,
+    fill_rgb: Option<[u8; 3]>,
+    custom_slots: bool,
+    tag: &str,
+) -> Result<(encoder::IntroFilter, TempDirGuard), BuildError> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("musadvd_intro_{}_{}_{id}", std::process::id(), tag));
+    std::fs::create_dir_all(&dir).at(&dir)?;
+    let guard = TempDirGuard(dir.clone());
+    let mut sprites = Vec::with_capacity(intro.sprites.len());
+    for (k, s) in intro.sprites.iter().enumerate() {
+        let source = match &s.pixels {
+            menu_anim::Pixels::Image(img) => {
+                if img.width() == 0 || img.height() == 0 {
+                    continue;
+                }
+                let p = dir.join(format!("s_{k:03}.png"));
+                img.save(&p).map_err(|e| BuildError::Template(format!("intro sprite: {e}")))?;
+                encoder::IntroSpriteSource::Image(p)
+            }
+            menu_anim::Pixels::Slot { index, .. } => {
+                let slot_idx = if custom_slots {
+                    intro.slots.get(*index).copied().unwrap_or(*index)
+                } else {
+                    *index
+                };
+                encoder::IntroSpriteSource::Slot(slot_idx)
+            }
+        };
+        sprites.push(encoder::IntroSpriteFilter {
+            source,
+            rect: s.rect,
+            opacity: s.opacity,
+            keys: s.keys.clone(),
+        });
+    }
+    Ok((
+        encoder::IntroFilter {
+            secs: intro.secs,
+            end: intro.end,
+            frames: intro.frames,
+            fill_rgb,
+            sprites,
+        },
+        guard,
+    ))
+}
+
 /// Parameters for encoding one DVD title via [`encode_title`].
 struct EncodeTitleParams<'a> {
     tools: &'a Toolchain,
@@ -1253,12 +1315,13 @@ struct EncodeTitleParams<'a> {
     tv: TvStandard,
     resolution: Resolution,
     progress: JobProgress,
+    sink: Option<Box<dyn std::io::Write + Send>>,
 }
 
 /// Encodes one title straight into its DVD program stream (subtitles via piped spumux);
 /// reports its own progress (0..1) with frame telemetry.
 async fn encode_title(p: EncodeTitleParams<'_>) -> Result<(TitleReport, Option<&'static str>), BuildError> {
-    let EncodeTitleParams { tools, title: t, work, video_kbps, two_pass, fast, hw_decode, tv, resolution, progress } = p;
+    let EncodeTitleParams { tools, title: t, work, video_kbps, two_pass, fast, hw_decode, tv, resolution, progress, sink } = p;
     let copy_video = t.copy_kbps.is_some();
     let hwaccel = match hw_decode.filter(|_| !copy_video) {
         Some(mode) => tools.probe_hwaccel(&t.info.path, mode).await,
@@ -1296,16 +1359,32 @@ async fn encode_title(p: EncodeTitleParams<'_>) -> Result<(TitleReport, Option<&
     // Frames done count over both runs of a 2-pass encode; never let them go backwards (the
     // closing report of a run carries no frame number).
     let mut frames_seen = 0.0f64;
-    let logs = encoder::run_encode_with_external(tools, &job, &t.external_subtitles, &t.sub_stream_ids(), |phase, p| {
-        let (fraction, base) = match phase {
-            EncodePhase::Single => (0.98 * p.fraction, 0.0),
-            EncodePhase::Analysis => (0.49 * p.fraction, 0.0),
-            EncodePhase::Final => (0.49 + 0.49 * p.fraction, frames_per_run),
-        };
-        frames_seen = frames_seen.max(base + p.frame as f64);
-        progress.report_frames(fraction, frames_seen, p.fps);
-    })
-    .await?;
+    let logs = match sink {
+        Some(sink) => {
+            encoder::run_encode_with_external_to_sink(tools, &job, &t.external_subtitles, &t.sub_stream_ids(), sink, |phase, p| {
+                let (fraction, base) = match phase {
+                    EncodePhase::Single => (0.98 * p.fraction, 0.0),
+                    EncodePhase::Analysis => (0.49 * p.fraction, 0.0),
+                    EncodePhase::Final => (0.49 + 0.49 * p.fraction, frames_per_run),
+                };
+                frames_seen = frames_seen.max(base + p.frame as f64);
+                progress.report_frames(fraction, frames_seen, p.fps);
+            })
+            .await?
+        }
+        None => {
+            encoder::run_encode_with_external(tools, &job, &t.external_subtitles, &t.sub_stream_ids(), |phase, p| {
+                let (fraction, base) = match phase {
+                    EncodePhase::Single => (0.98 * p.fraction, 0.0),
+                    EncodePhase::Analysis => (0.49 * p.fraction, 0.0),
+                    EncodePhase::Final => (0.49 + 0.49 * p.fraction, frames_per_run),
+                };
+                frames_seen = frames_seen.max(base + p.frame as f64);
+                progress.report_frames(fraction, frames_seen, p.fps);
+            })
+            .await?
+        }
+    };
     for (n, l) in logs.iter().enumerate() {
         std::fs::write(work.join(format!("{}.log", job.subtitle_xml(n))), l).at(work)?;
     }
@@ -1984,7 +2063,8 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
     let all_pages = &stage.pages;
     let menu_pages = all_pages.len();
     let motion_pages = all_pages.iter().filter(|(_, f)| f.is_motion()).count();
-    let menu_jobs = if motion_pages > 0 { heavy_jobs } else { cpu_jobs };
+    const MOTION_MENU_MAX_JOBS: usize = 2;
+    let menu_jobs = if motion_pages > 0 { heavy_jobs.min(MOTION_MENU_MAX_JOBS) } else { cpu_jobs };
     log(Event::Step(if motion_pages > 0 {
         tf!(opts.ui_lang, "menu_pages_motion", pages = menu_pages, motion = motion_pages, jobs = menu_jobs)
     } else {
@@ -1993,63 +2073,71 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
     if let Some(note) = stage.sound_note.as_ref().filter(|_| motion_pages > 0) {
         log(Event::Step(note.clone()));
     }
+    let mut menu_hw_cache = std::collections::HashMap::new();
+    let mut page_hwaccels = Vec::with_capacity(all_pages.len());
+    for (_, files) in all_pages {
+        let hw = if opts.hw_decode && files.is_motion() {
+            if let Some(media) = files.custom.as_ref() {
+                crate::tools::common_hwaccel(&tools, encoder::custom_menu_video_paths(media), opts.hw_accel, &mut menu_hw_cache).await
+            } else {
+                let paths = files.video_slots.iter().map(|s| s.clip.path.as_path());
+                crate::tools::common_hwaccel(&tools, paths, opts.hw_accel, &mut menu_hw_cache).await
+            }
+        } else {
+            None
+        };
+        page_hwaccels.push(hw);
+    }
     let menu_sounds: Vec<(String, Option<ClipSource>)> =
         all_pages.iter().map(|(spec, files)| (spec.vob.clone(), files.audio.clone())).collect();
     let jobs: Vec<Job<f64>> = all_pages
         .iter()
-        .map(|(spec, files)| {
+        .zip(page_hwaccels)
+        .enumerate()
+        .map(|(page_idx, ((spec, files), hwaccel))| {
             let audio = files.audio.clone();
             let (tools, work, vob, files) = (tools.clone(), work.clone(), spec.vob.clone(), files.clone());
-            job(move |_| async move {
+            job(move |progress| async move {
                 let raw = format!("{}_raw.mpg", vob.trim_end_matches(".mpg"));
+                let (intro_filter, _intro_guard) = match &files.intro {
+                    Some(intro) => {
+                        let fill = if files.custom.is_some() { None } else { Some(files.intro_fill) };
+                        let (filter, guard) = build_intro_filter(intro, fill, files.custom.is_some(), &format!("dvd_{page_idx}"))?;
+                        (Some(filter), Some(guard))
+                    }
+                    None => (None, None),
+                };
                 let args = match files.motion_secs.filter(|_| files.is_motion()) {
-                    _ if files.custom.is_some() => encoder::custom_menu_args(
+                    _ if files.custom.is_some() => encoder::custom_menu_args_hw_with_intro(
                         tv,
                         &files.frame,
                         files.custom.as_ref().expect("checked"),
                         files.motion_secs.unwrap_or(1.0),
                         audio.as_ref(),
                         files.intro.as_ref().map(|i| i.secs),
+                        intro_filter.as_ref(),
+                        hwaccel,
                         &work.join(&raw),
                     ),
-                    Some(secs) => encoder::motion_menu_args(&encoder::MotionMenuJob {
-                        tv,
-                        base: &files.background,
-                        foreground: files.foreground.as_deref(),
-                        slots: &files.video_slots,
-                        duration_secs: secs,
-                        audio: audio.as_ref(),
-                        intro_secs: files.intro.as_ref().map(|i| i.secs),
-                        output: &work.join(&raw),
-                    }),
+                    Some(secs) => encoder::motion_menu_args_hw_with_intro(
+                        &encoder::MotionMenuJob {
+                            tv,
+                            base: &files.background,
+                            foreground: files.foreground.as_deref(),
+                            slots: &files.video_slots,
+                            duration_secs: secs,
+                            audio: audio.as_ref(),
+                            intro_secs: files.intro.as_ref().map(|i| i.secs),
+                            output: &work.join(&raw),
+                        },
+                        hwaccel,
+                        intro_filter.as_ref(),
+                    ),
                     None => encoder::menu_still_args(tv, &files.background, &work.join(&raw)),
                 };
                 let secs = files.motion_secs.unwrap_or(1.0);
-                match &files.intro {
-                    // The intro frames go ffmpeg -> Rust (slot videos) -> ffmpeg over pipes, never to disk.
-                    Some(intro) => {
-                        // Stream 0 is the page background, the slot videos follow.
-                        let streams: Vec<RawStream> = if let Some(media) = &files.custom {
-                            let frame = files.frame;
-                            let rate = menu_anim::dvd_rate(tv);
-                            std::iter::once(encoder::intro_background_stream(&frame, rate, media, intro.frames))
-                                .chain(intro.slots.iter().filter_map(|&l| encoder::intro_slot_stream(&frame, rate, &media.layers[l], intro.frames)))
-                                .collect()
-                        } else {
-                            std::iter::once(encoder::dvd_background_stream(tv, files.intro_fill, intro.frames))
-                                .chain(files.video_slots.iter().map(|s| encoder::dvd_slot_stream(tv, s, intro.frames)))
-                                .collect()
-                        };
-                        let (sprites, frames, end) = (intro.sprites.clone(), intro.frames, intro.end);
-                        let (w, h) = tv.size();
-                        let compose = Arc::new(move |k: usize, streams: &[&[u8]]| {
-                            let (background, slots) = streams.split_first().expect("background stream");
-                            menu_anim::composite_frame(w, h, background, &sprites, slots, menu_anim::frame_time(k, frames, end))
-                        });
-                        tools.ffmpeg_piped(&args, &streams, frames, secs, compose, |_| {}).await?;
-                    }
-                    None => tools.ffmpeg(&args, secs, |_| {}).await?,
-                }
+                tools.ffmpeg(&args, secs, |p| progress.report(p)).await?;
+                drop(_intro_guard);
                 let xml = files.spumux_xml.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
                 if !xml.is_empty() && files.spumux_xml.exists() {
                     let spu_log = tools.spumux(&work, &xml, &raw, &vob, 0).await?;
@@ -2073,12 +2161,26 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
             })
         })
         .collect();
+    let mut page_fracs = vec![0.0f64; menu_pages];
+    let mut page_done = 0usize;
     let menu_sizes = run_limited(menu_jobs, jobs, cancel, |e| {
-        if let JobEvent::Finished { finished, total, .. } = e {
-            log(Event::Progress {
-                label: format!("Building menus ({finished}/{total})"),
-                fraction: finished as f64 / total as f64,
-            });
+        match e {
+            JobEvent::Progress { index, fraction, .. } => {
+                page_fracs[index] = fraction.clamp(0.0, 1.0);
+                let total = page_fracs.len().max(1);
+                log(Event::Progress {
+                    label: format!("Building menus ({page_done}/{total})"),
+                    fraction: page_fracs.iter().sum::<f64>() / total as f64,
+                });
+            }
+            JobEvent::Finished { index, finished, total } => {
+                page_done = finished;
+                page_fracs[index] = 1.0;
+                log(Event::Progress {
+                    label: format!("Building menus ({finished}/{total})"),
+                    fraction: page_fracs.iter().sum::<f64>() / total.max(1) as f64,
+                });
+            }
         }
     })
     .await?;
@@ -2145,15 +2247,16 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
         }
     }
 
-    // 7. Encode titles (independent titlesets in parallel) ---------------------------------------
+    // 7. Encode titles directly into VTS_xx_1.VOB (independent titlesets in parallel) ---------------
     let count = titles.len();
+    let ts_count = groups.len();
     let passes = match (opts.two_pass, opts.fast_encode) {
         (true, true) => tr(opts.ui_lang, "passes_2_fast"),
         (true, false) => tr(opts.ui_lang, "passes_2"),
         (false, true) => tr(opts.ui_lang, "passes_1_fast"),
         (false, false) => tr(opts.ui_lang, "passes_1"),
     };
-    let encode_jobs = heavy_jobs.min(count);
+    let encode_jobs = heavy_jobs.min(ts_count).max(1);
     log(Event::Step(format!(
         "Encoding {count} titles ({passes}, {encode_jobs} in parallel, {} kbps video, {} {}×{})",
         plan.video_kbps,
@@ -2162,40 +2265,78 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
         resolution.frame_size(tv).1
     )));
     log(Event::Phase(BuildPhase::Encoding { index: 0, count }));
-    let jobs: Vec<Job<(TitleReport, Option<&'static str>)>> = titles
+    let dvd_dest = work.join("DVD");
+    let video_ts_work = dvd_dest.join("VIDEO_TS");
+    std::fs::create_dir_all(&video_ts_work).at(&video_ts_work)?;
+    std::fs::create_dir_all(dvd_dest.join("AUDIO_TS")).at(&dvd_dest)?;
+    let jobs: Vec<Job<(Vec<(TitleReport, Option<&'static str>)>, crate::dvd_mux::PreMuxedTitleset)>> = groups
         .iter()
-        .map(|t| {
-            let (t, tools, work) = (t.clone(), tools.clone(), work.clone());
-            let video_kbps = t.copy_kbps.unwrap_or_else(|| plan.video_kbps.min(DVD_MAX_TOTAL_KBPS.saturating_sub(t.audio_kbps())));
+        .enumerate()
+        .map(|(ts_idx, g)| {
+            let members: Vec<TitlePlan> = titles[g.clone()].to_vec();
+            let (tools, work, video_ts_work) = (tools.clone(), work.clone(), video_ts_work.clone());
             let (two_pass, fast, hw_decode) = (opts.two_pass, opts.fast_encode, opts.hw_decode.then_some(opts.hw_accel));
+            let plan_video_kbps = plan.video_kbps;
             job(move |progress| async move {
-                encode_title(EncodeTitleParams {
-                    tools: &tools,
-                    title: &t,
-                    work: &work,
-                    video_kbps,
-                    two_pass,
-                    fast,
-                    hw_decode,
-                    tv,
-                    resolution,
-                    progress,
-                })
-                .await
+                let vob_names: Vec<String> = members.iter().map(|m| format!("{}.mpg", m.stem)).collect();
+                let files = crate::dvd_mux::VobFiles {
+                    dir: video_ts_work,
+                    base: format!("VTS_{:02}", ts_idx + 1),
+                    single: false,
+                };
+                let pal = tv == TvStandard::Pal;
+                let wide = members[0].aspect == Aspect::Wide;
+                let session = Arc::new(std::sync::Mutex::new(Some(crate::dvd_mux::StreamVobSession::new(files, &vob_names, pal, wide))));
+                let mut results = Vec::with_capacity(members.len());
+                for (vnum, t) in members.iter().enumerate() {
+                    let video_kbps = t.copy_kbps.unwrap_or_else(|| plan_video_kbps.min(DVD_MAX_TOTAL_KBPS.saturating_sub(t.audio_kbps())));
+                    let sink = crate::dvd_mux::OwnedStreamVobSink::new(session.clone(), vnum)
+                        .map_err(|e| AuthorError::Native(e.to_string()))?;
+                    let res = encode_title(EncodeTitleParams {
+                        tools: &tools,
+                        title: t,
+                        work: &work,
+                        video_kbps,
+                        two_pass,
+                        fast,
+                        hw_decode,
+                        tv,
+                        resolution,
+                        progress: JobProgress { index: progress.index, tx: progress.tx.clone() },
+                        sink: Some(Box::new(sink)),
+                    })
+                    .await?;
+                    results.push(res);
+                }
+                let premuxed = session
+                    .lock()
+                    .map_err(|_| AuthorError::Native("stream session poisoned".into()))?
+                    .take()
+                    .ok_or_else(|| AuthorError::Native("stream session missing".into()))?
+                    .finish()
+                    .map_err(|e| AuthorError::Native(e.to_string()))?;
+                Ok((results, premuxed))
             })
         })
         .collect();
 
-    // Overall progress: per-title fractions weighted by duration, throttled for smooth UIs.
-    let weights: Vec<f64> = titles.iter().map(|t| t.info.duration_secs.max(1.0) / total_secs.max(1.0)).collect();
-    let mut fractions = vec![0.0f64; count];
+    // Overall progress: per-titleset fractions weighted by duration, throttled for smooth UIs.
+    let weights: Vec<f64> = groups
+        .iter()
+        .map(|g| titles[g.clone()].iter().map(|t| t.info.duration_secs.max(1.0)).sum::<f64>() / total_secs.max(1.0))
+        .collect();
+    let member_counts: Vec<usize> = groups.iter().map(|g| g.len()).collect();
+    let mut fractions = vec![0.0f64; ts_count];
     let mut finished_titles = 0usize;
     let mut last_emit = std::time::Instant::now();
     let mut last_overall = -1.0f64;
-    let labels: Vec<String> = titles.iter().map(|t| t.label.clone()).collect();
-    // Remaining time: frames of all titles against the encoders' fps, then authoring; the
+    let labels: Vec<String> = groups.iter().map(|g| titles[g.start].label.clone()).collect();
+    // Remaining time: frames of all titlesets against the encoders' fps, then authoring; the
     // image + burn estimate assumes the default speed (DVD-5 max, DVD-9 4x) with verification.
-    let frames: Vec<f64> = titles.iter().map(|t| t.info.duration_secs * output_fps(tv)).collect();
+    let frames: Vec<f64> = groups
+        .iter()
+        .map(|g| titles[g.clone()].iter().map(|t| t.info.duration_secs * output_fps(tv)).sum())
+        .collect();
     let mut frame_eta = FrameEta::new(&frames, if opts.two_pass { 2 } else { 1 });
     let expected_bytes = plan.estimated_mb * 1024.0 * 1024.0;
     let dual_layer = expected_bytes > SINGLE_LAYER_BYTES;
@@ -2204,7 +2345,7 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
     let mut last_eta = std::time::Instant::now() - std::time::Duration::from_secs(10);
     let encode_start = std::time::Instant::now();
     log(Event::Eta(Eta::localized(opts.ui_lang, JobPhase::Encoding, Some(tf!(opts.ui_lang, "eta_video_n", n = 1, count = count)), None, burn_estimate)));
-    let reports = run_limited(encode_jobs, jobs, cancel, |e| {
+    let ts_outputs = run_limited(encode_jobs, jobs, cancel, |e| {
         let finished_now = match e {
             JobEvent::Progress { index, fraction, telemetry } => {
                 fractions[index] = fraction.clamp(0.0, 1.0);
@@ -2213,9 +2354,9 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
                 }
                 None
             }
-            JobEvent::Finished { index, finished, .. } => {
+            JobEvent::Finished { index, .. } => {
                 fractions[index] = 1.0;
-                finished_titles = finished;
+                finished_titles += member_counts[index];
                 frame_eta.finish(index);
                 Some(index)
             }
@@ -2241,7 +2382,16 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
         }
     })
     .await?;
-    let (reports, hwaccels): (Vec<TitleReport>, Vec<Option<&'static str>>) = reports.into_iter().unzip();
+    let mut reports = Vec::with_capacity(count);
+    let mut hwaccels = Vec::with_capacity(count);
+    let mut premuxed = Vec::with_capacity(ts_count);
+    for (ts_res, pm) in ts_outputs {
+        for (rep, hw) in ts_res {
+            reports.push(rep);
+            hwaccels.push(hw);
+        }
+        premuxed.push(pm);
+    }
     if let Some(hw) = hwaccels.iter().flatten().next() {
         log(Event::Step(tf!(opts.ui_lang, "gpu_decode", hw = hw)));
     } else if opts.hw_decode && titles.iter().any(|t| t.copy_kbps.is_none()) {
@@ -2307,23 +2457,16 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
     let authoring_xml = author::dvdauthor_xml(&layout)?;
     std::fs::write(work.join("dvdauthor.xml"), &authoring_xml)?;
     log(Event::Phase(BuildPhase::Authoring));
-    let vob_bytes: f64 = std::fs::read_dir(&work)
-        .map(|rd| {
-            rd.filter_map(Result::ok)
-                .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("mpg")))
-                .filter_map(|e| e.metadata().ok())
-                .map(|m| m.len() as f64)
-                .sum()
-        })
-        .unwrap_or(expected_bytes);
+    let vob_bytes: f64 = premuxed.iter().map(|p| p.bytes_written as f64).sum();
     let burn_estimate = Some(eta::image_and_burn_secs(eta::Medium::Dvd, vob_bytes, eta::default_speed_x(eta::Medium::Dvd, dual_layer), true, dual_layer));
     log(Event::Eta(Eta::localized(opts.ui_lang, JobPhase::Authoring, None, Some(eta::authoring_secs(vob_bytes)), burn_estimate)));
     log(Event::Step(tr(opts.ui_lang, "authoring_created")));
     cancel.check()?;
     let authoring_log = {
         let (work, dest) = (work.clone(), work.join(&layout.dest));
+        let premuxed: Vec<Option<crate::dvd_mux::PreMuxedTitleset>> = premuxed.into_iter().map(Some).collect();
         cancellable(cancel, async move {
-            tokio::task::spawn_blocking(move || author::author_dvd(&layout, &work, &dest))
+            tokio::task::spawn_blocking(move || author::author_dvd_with_premuxed(&layout, &work, &dest, premuxed))
                 .await
                 .map_err(|e| AuthorError::Native(e.to_string()))?
         })

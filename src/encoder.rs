@@ -165,6 +165,9 @@ pub struct VideoProcessing {
     /// `eq` saturation multiplier (neutral `1.0`, clamped `0.0..=3.0`).
     #[serde(default)]
     pub saturation: Option<f32>,
+    /// Fast scaling (`bilinear` instead of `filter`).
+    #[serde(default)]
+    pub fast_scale: bool,
 }
 
 impl VideoProcessing {
@@ -291,12 +294,79 @@ fn fit_chain(v: &VideoStream, aspect: Aspect, frame: (u32, u32), fps: &str, matr
     let early = picture_before_scale(v, w, h);
     let mut f = source_chain(v, vp, early);
     f.push(format!("fps={fps}"));
-    f.push(format!("scale={w}:{h}:flags={}:out_color_matrix={matrix}:out_range=tv", vp.filter.flag()));
+    let flag = if vp.fast_scale { "bilinear" } else { vp.filter.flag() };
+    f.push(format!("scale={w}:{h}:flags={flag}:out_color_matrix={matrix}:out_range=tv"));
     if !early {
         f.extend(picture_filters(vp));
     }
     f.extend(fit);
     f
+}
+
+/// Whether `v` can be downscaled on the GPU (`scale_cuda` / `scale_qsv`) before `hwdownload`:
+/// requires a supported GPU scale backend, `yuv420p` source, `Letterbox`/`Stretch`, and no
+/// CPU-only source filters (crop, deinterlace, HDR tonemap, picture filters).
+pub fn can_gpu_scale(v: &VideoStream, vp: VideoProcessing, hw: &str) -> bool {
+    crate::tools::gpu_scale_backend(hw).is_some()
+        && v.crop.is_none()
+        && deint_filter(v, vp).is_none()
+        && !v.hdr
+        && !vp.has_picture_filters()
+        && v.pix_fmt == "yuv420p"
+        && matches!(vp.scale, ScaleMode::Letterbox | ScaleMode::Stretch)
+}
+
+fn gpu_fit_chain(
+    v: &VideoStream,
+    aspect: Aspect,
+    frame: (u32, u32),
+    fps: &str,
+    matrix: &str,
+    vp: VideoProcessing,
+    backend: &str,
+) -> Vec<String> {
+    let (fw, fh) = frame;
+    let ((w, h), fit) = match vp.scale {
+        ScaleMode::Letterbox => {
+            let s = active_size(v.display_aspect, aspect, frame);
+            (s, (s != frame).then(|| format!("pad={fw}:{fh}:(ow-iw)/2:(oh-ih)/2:black")))
+        }
+        ScaleMode::Stretch => (frame, None),
+        ScaleMode::PanScan => unreachable!("PanScan is excluded by can_gpu_scale"),
+    };
+    let gpu_scale = match backend {
+        "cuda" => {
+            let algo = if vp.fast_scale { "bilinear" } else { vp.filter.flag() };
+            format!("scale_cuda=w={w}:h={h}:interp_algo={algo}:format=nv12")
+        }
+        "qsv" => format!("scale_qsv=w={w}:h={h}:format=nv12"),
+        _ => unreachable!("unsupported gpu_scale_backend"),
+    };
+    let mut f = vec![
+        gpu_scale,
+        "hwdownload".to_string(),
+        "format=nv12".to_string(),
+        format!("fps={fps}"),
+        format!("scale=out_color_matrix={matrix}:out_range=tv"),
+    ];
+    f.extend(fit);
+    f
+}
+
+/// GPU-scaled DVD `-vf` chain: downscales on GPU (`scale_cuda` / `scale_qsv`) before
+/// `hwdownload,format=nv12` and finishes color matrix, padding and frame rate on CPU.
+pub fn gpu_video_filter(
+    v: &VideoStream,
+    aspect: Aspect,
+    tv: TvStandard,
+    resolution: Resolution,
+    vp: VideoProcessing,
+    backend: &str,
+) -> String {
+    let mut f = gpu_fit_chain(v, aspect, resolution.frame_size(tv), tv.frame_rate(), "bt601", vp, backend);
+    f.push(format!("setdar={}", aspect.as_str().replace(':', "/")));
+    f.push("format=yuv420p".to_string());
+    f.join(",")
 }
 
 /// ffmpeg `-vf` chain: deinterlace, frame rate of the TV standard, scale into the coded frame
@@ -949,25 +1019,42 @@ impl EncodeJob<'_> {
     }
 
     /// Input and video stream selection/filter, shared by all runs.
-    fn video_input_args(&self) -> Vec<OsString> {
+    fn video_input_args_with(&self, gpu_scale: bool) -> Vec<OsString> {
         let v = self.info.video.as_ref().expect("probed file has video");
+        let gpu_backend = if gpu_scale && !self.copy_video {
+            self.hwaccel.and_then(|hw| can_gpu_scale(v, self.video, hw).then(|| crate::tools::gpu_scale_backend(hw)).flatten())
+        } else {
+            None
+        };
         let mut a: Vec<OsString> = vec!["-y".into()];
         if self.copy_video {
             a.extend(["-fflags".into(), "+genpts".into()]);
         } else if let Some(hw) = self.hwaccel {
             a.extend(crate::tools::hwaccel_input_args(hw));
+            if let Some(backend) = gpu_backend {
+                a.extend(["-hwaccel_output_format".into(), backend.into()]);
+            }
         }
         a.extend(self.info.input_args());
         a.extend(["-map".into(), format!("0:{}", v.index).into()]);
         if !self.copy_video {
-            a.extend(["-vf".into(), video_filter(v, self.aspect, self.tv, self.resolution, self.video).into()]);
+            let vf = match gpu_backend {
+                Some(backend) => gpu_video_filter(v, self.aspect, self.tv, self.resolution, self.video, backend),
+                None => video_filter(v, self.aspect, self.tv, self.resolution, self.video),
+            };
+            a.extend(["-vf".into(), vf.into()]);
         }
         a
     }
 
     /// Arguments of the 2-pass analysis run: fast video-only statistics collection, no real output.
     pub fn first_pass_args(&self) -> Vec<OsString> {
-        let mut a = self.video_input_args();
+        self.first_pass_args_with(false)
+    }
+
+    /// Like [`EncodeJob::first_pass_args`], optionally enabling GPU-side downscaling.
+    pub fn first_pass_args_with(&self, gpu_scale: bool) -> Vec<OsString> {
+        let mut a = self.video_input_args_with(gpu_scale);
         a.extend(self.video_codec_args(true));
         a.extend([
             "-pass".into(),
@@ -1039,8 +1126,13 @@ impl EncodeJob<'_> {
     /// AC-3 audio straight into a DVD program stream at `output` (a file or `pipe:1`), so no
     /// elementary streams and no separate mux pass touch the disk.
     pub fn encode_args(&self, output: impl Into<OsString>) -> Vec<OsString> {
+        self.encode_args_with(output, false)
+    }
+
+    /// Like [`EncodeJob::encode_args`], optionally enabling GPU-side downscaling.
+    pub fn encode_args_with(&self, output: impl Into<OsString>, gpu_scale: bool) -> Vec<OsString> {
         let s = |x: &str| OsString::from(x);
-        let mut a = self.video_input_args();
+        let mut a = self.video_input_args_with(gpu_scale);
         if self.copy_video {
             a.extend([s("-c:v"), s("copy")]);
         } else {
@@ -1140,26 +1232,98 @@ pub async fn run_encode_with_external(
         std::fs::write(job.dir.join(&xml), text).map_err(io)?;
         stages.push((xml, id(n)));
     }
+    let gpu_scale = if !job.copy_video {
+        if let (Some(hw), Some(v)) = (job.hwaccel, job.info.video.as_ref()) {
+            can_gpu_scale(v, job.video, hw) && tools.probe_gpu_scale(&job.info.path, hw).await
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     let cleanup = |job: &EncodeJob| {
         job.cleanup_passlogs().map_err(|error| ToolError::Io { tool: "2-pass log cleanup".into(), error })
     };
     let final_phase = if job.uses_two_pass() {
         cleanup(job)?;
-        tools.ffmpeg_with(&job.first_pass_args(), duration, |p| progress(EncodePhase::Analysis, p)).await?;
+        tools.ffmpeg_with(&job.first_pass_args_with(gpu_scale), duration, |p| progress(EncodePhase::Analysis, p)).await?;
         EncodePhase::Final
     } else {
         EncodePhase::Single
     };
     let logs = if stages.is_empty() {
         let out = job.dir.join(job.vob());
-        tools.ffmpeg_with(&job.encode_args(out), duration, |p| progress(final_phase, p)).await?;
+        tools.ffmpeg_with(&job.encode_args_with(out, gpu_scale), duration, |p| progress(final_phase, p)).await?;
         vec![]
     } else {
-        let args = job.encode_args("pipe:1");
+        let args = job.encode_args_with("pipe:1", gpu_scale);
         tools
             .ffmpeg_spumux_pipeline(&args, &job.dir, &stages, &job.vob(), duration, |p| progress(final_phase, p))
             .await?
     };
+    if job.uses_two_pass() {
+        cleanup(job)?;
+    }
+    Ok(logs)
+}
+
+/// Like [`run_encode_with_external`], streaming the final MPEG program stream into `sink`
+/// instead of writing `job.vob()` to disk.
+pub async fn run_encode_with_external_to_sink(
+    tools: &Toolchain,
+    job: &EncodeJob<'_>,
+    external_subtitles: &[ExternalSubtitle],
+    stream_ids: &[u32],
+    sink: Box<dyn std::io::Write + Send>,
+    mut progress: impl FnMut(EncodePhase, FfmpegProgress),
+) -> Result<Vec<String>, ToolError> {
+    let duration = job.info.duration_secs;
+    let io = |error| ToolError::Io { tool: "work folder".into(), error };
+    let mut stages = Vec::new();
+    let id = |n: usize| stream_ids.get(n).copied().unwrap_or(n as u32);
+    if let Some(args) = job.subtitle_args() {
+        tools.ffmpeg(&args, duration, |_| {}).await?;
+    }
+    for (n, sub) in job.subtitles.iter().enumerate() {
+        let xml = job.subtitle_xml(n);
+        let text = if sub.kind == SubtitleKind::Text || sub.codec == "dvb_teletext" {
+            text_subtitle_xml(job, n, sub).await?
+        } else {
+            bitmap_subtitle_xml(tools, job, n, sub).await?
+        };
+        std::fs::write(job.dir.join(&xml), text).map_err(io)?;
+        stages.push((xml, id(n)));
+    }
+    for (i, ext) in external_subtitles.iter().enumerate() {
+        let n = job.subtitles.len() + i;
+        let xml = job.subtitle_xml(n);
+        let text = external_subtitle_xml(tools, job, n, ext).await?;
+        std::fs::write(job.dir.join(&xml), text).map_err(io)?;
+        stages.push((xml, id(n)));
+    }
+    let gpu_scale = if !job.copy_video {
+        if let (Some(hw), Some(v)) = (job.hwaccel, job.info.video.as_ref()) {
+            can_gpu_scale(v, job.video, hw) && tools.probe_gpu_scale(&job.info.path, hw).await
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    let cleanup = |job: &EncodeJob| {
+        job.cleanup_passlogs().map_err(|error| ToolError::Io { tool: "2-pass log cleanup".into(), error })
+    };
+    let final_phase = if job.uses_two_pass() {
+        cleanup(job)?;
+        tools.ffmpeg_with(&job.first_pass_args_with(gpu_scale), duration, |p| progress(EncodePhase::Analysis, p)).await?;
+        EncodePhase::Final
+    } else {
+        EncodePhase::Single
+    };
+    let args = job.encode_args_with("pipe:1", gpu_scale);
+    let logs = tools
+        .ffmpeg_spumux_pipeline_to_sink(&args, &job.dir, &stages, sink, duration, |p| progress(final_phase, p))
+        .await?;
     if job.uses_two_pass() {
         cleanup(job)?;
     }
@@ -1197,6 +1361,21 @@ pub const BD_SILENCE_KBPS: u32 = 192;
 /// frame in BT.709 (bars, crop or stretch per `vp.scale`), square pixels.
 pub fn bd_video_filter(v: &VideoStream, rate: BdRate, resolution: Resolution, vp: VideoProcessing) -> String {
     let mut f = fit_chain(v, Aspect::Wide, resolution.frame_size(TvStandard::Pal), &rate.ffmpeg(), "bt709", vp);
+    f.push("setsar=1".to_string());
+    f.push("format=yuv420p".to_string());
+    f.join(",")
+}
+
+/// GPU-scaled Blu-ray `-vf` chain: downscales on GPU (`scale_cuda` / `scale_qsv`) before
+/// `hwdownload,format=nv12` and finishes color matrix, padding and frame rate on CPU.
+pub fn gpu_bd_video_filter(
+    v: &VideoStream,
+    rate: BdRate,
+    resolution: Resolution,
+    vp: VideoProcessing,
+    backend: &str,
+) -> String {
+    let mut f = gpu_fit_chain(v, Aspect::Wide, resolution.frame_size(TvStandard::Pal), &rate.ffmpeg(), "bt709", vp, backend);
     f.push("setsar=1".to_string());
     f.push("format=yuv420p".to_string());
     f.join(",")
@@ -1601,11 +1780,19 @@ impl BdEncodeJob<'_> {
     }
 
     /// Inputs and the video map/filter; `with_audio` adds the silence source when needed.
-    fn input_args(&self, with_audio: bool) -> Vec<OsString> {
+    fn input_args_with(&self, with_audio: bool, gpu_scale: bool) -> Vec<OsString> {
         let v = self.info.video.as_ref().expect("probed file has video");
+        let gpu_backend = if gpu_scale && !self.copy_video {
+            self.hwaccel.and_then(|hw| can_gpu_scale(v, self.video, hw).then(|| crate::tools::gpu_scale_backend(hw)).flatten())
+        } else {
+            None
+        };
         let mut a: Vec<OsString> = vec!["-y".into()];
         if let Some(hw) = self.hwaccel.filter(|_| !self.copy_video) {
             a.extend(crate::tools::hwaccel_input_args(hw));
+            if let Some(backend) = gpu_backend {
+                a.extend(["-hwaccel_output_format".into(), backend.into()]);
+            }
         }
         a.extend(self.info.input_args());
         if with_audio && self.silence_count() > 0 {
@@ -1615,14 +1802,23 @@ impl BdEncodeJob<'_> {
         }
         a.extend(["-map".into(), format!("0:{}", v.index).into()]);
         if !self.copy_video {
-            a.extend(["-vf".into(), bd_video_filter(v, self.rate, self.resolution, self.video).into()]);
+            let vf = match gpu_backend {
+                Some(backend) => gpu_bd_video_filter(v, self.rate, self.resolution, self.video, backend),
+                None => bd_video_filter(v, self.rate, self.resolution, self.video),
+            };
+            a.extend(["-vf".into(), vf.into()]);
         }
         a
     }
 
     /// 2-pass analysis run: video only, statistics log, no real output.
     pub fn first_pass_args(&self) -> Vec<OsString> {
-        let mut a = self.input_args(false);
+        self.first_pass_args_with(false)
+    }
+
+    /// Like [`BdEncodeJob::first_pass_args`], optionally enabling GPU-side downscaling.
+    pub fn first_pass_args_with(&self, gpu_scale: bool) -> Vec<OsString> {
+        let mut a = self.input_args_with(false, gpu_scale);
         a.extend(self.video_codec_args());
         a.extend(["-pass", "1", "-passlogfile"].map(OsString::from));
         a.push(self.passlog_prefix().into_os_string());
@@ -1632,8 +1828,13 @@ impl BdEncodeJob<'_> {
 
     /// The transcoding run (1-pass, or the final run of a 2-pass encode) writing `output`.
     pub fn encode_args(&self, output: impl Into<OsString>) -> Vec<OsString> {
+        self.encode_args_with(output, false)
+    }
+
+    /// Like [`BdEncodeJob::encode_args`], optionally enabling GPU-side downscaling.
+    pub fn encode_args_with(&self, output: impl Into<OsString>, gpu_scale: bool) -> Vec<OsString> {
         let s = |x: &str| OsString::from(x);
-        let mut a = self.input_args(true);
+        let mut a = self.input_args_with(true, gpu_scale);
         a.extend(self.video_codec_args());
         if self.x264_two_pass() {
             a.extend([s("-pass"), s("2"), s("-passlogfile"), self.passlog_prefix().into_os_string()]);
@@ -1660,17 +1861,26 @@ pub async fn run_bd_encode(
     mut progress: impl FnMut(EncodePhase, FfmpegProgress),
 ) -> Result<(), ToolError> {
     let duration = job.info.duration_secs;
+    let gpu_scale = if !job.copy_video {
+        if let (Some(hw), Some(v)) = (job.hwaccel, job.info.video.as_ref()) {
+            can_gpu_scale(v, job.video, hw) && tools.probe_gpu_scale(&job.info.path, hw).await
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     let cleanup = || {
         cleanup_passlogs_in(&job.dir, &job.stem).map_err(|error| ToolError::Io { tool: "2-pass log cleanup".into(), error })
     };
     let final_phase = if job.x264_two_pass() {
         cleanup()?;
-        tools.ffmpeg_with(&job.first_pass_args(), duration, |p| progress(EncodePhase::Analysis, p)).await?;
+        tools.ffmpeg_with(&job.first_pass_args_with(gpu_scale), duration, |p| progress(EncodePhase::Analysis, p)).await?;
         EncodePhase::Final
     } else {
         EncodePhase::Single
     };
-    tools.ffmpeg_with(&job.encode_args(job.dir.join(job.mkv())), duration, |p| progress(final_phase, p)).await?;
+    tools.ffmpeg_with(&job.encode_args_with(job.dir.join(job.mkv()), gpu_scale), duration, |p| progress(final_phase, p)).await?;
     if job.x264_two_pass() {
         cleanup()?;
     }
@@ -2028,10 +2238,183 @@ pub struct MotionMenuJob<'a> {
 /// a closed GOP starts at that mark, where the author splits the VOB into the intro and the page
 /// cell, and the sound crossfades there like on Blu-ray.
 pub fn motion_menu_args(job: &MotionMenuJob<'_>) -> Vec<OsString> {
+    motion_menu_args_hw(job, None)
+}
+
+/// Source of one intro sprite in [`IntroFilter`].
+#[derive(Debug, Clone)]
+pub enum IntroSpriteSource {
+    /// Still image (PNG with alpha), rendered once at its final size.
+    Image(PathBuf),
+    /// Video slot / layer index (`clip{i}` in `motion_menu_args_hw`, `l{i}` in `custom_menu_graph`).
+    Slot(usize),
+}
+
+/// One element of an ffmpeg-filter menu intro.
+#[derive(Debug, Clone)]
+pub struct IntroSpriteFilter {
+    pub source: IntroSpriteSource,
+    pub rect: (f64, f64, f64, f64),
+    pub opacity: f32,
+    pub keys: Vec<crate::layout::ElementKey>,
+}
+
+/// Menu intro specification for in-graph ffmpeg compositing (replaces `-i pipe:0`).
+#[derive(Debug, Clone)]
+pub struct IntroFilter {
+    pub secs: f64,
+    pub end: f64,
+    pub frames: usize,
+    /// Solid background RGB for DVD template menus (`None` splits `[bg]` in custom menus).
+    pub fill_rgb: Option<[u8; 3]>,
+    pub sprites: Vec<IntroSpriteFilter>,
+}
+
+fn lerp_expr(
+    keys: &[crate::layout::ElementKey],
+    fallback: f64,
+    t_expr: &str,
+    extract: fn(&crate::layout::ElementKey) -> f64,
+) -> (String, bool) {
+    let Some(first) = keys.first() else {
+        return (format!("{fallback:.3}"), true);
+    };
+    let v0 = extract(first);
+    if keys.iter().all(|k| (extract(k) - v0).abs() < 1e-3) {
+        return (format!("{v0:.3}"), true);
+    }
+    let last = keys.last().unwrap();
+    let mut expr = format!("{:.3}", extract(last));
+    for w in keys.windows(2).rev() {
+        let (a, b) = (&w[0], &w[1]);
+        let (va, vb) = (extract(a), extract(b));
+        let dt = b.t - a.t;
+        let seg = if dt > 1e-6 {
+            format!("{va:.3}+({:.3})*({t_expr}-{:.6})/{dt:.6}", vb - va, a.t)
+        } else {
+            format!("{vb:.3}")
+        };
+        expr = format!("if(lte({t_expr}\\,{:.6})\\,{seg}\\,{expr})", b.t);
+    }
+    expr = format!("if(lte({t_expr}\\,{:.6})\\,{v0:.3}\\,{expr})", first.t);
+    (expr, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_intro_graph(
+    intro: &IntroFilter,
+    fw: u32,
+    fh: u32,
+    rate: &str,
+    fps_f64: f64,
+    slot_prefix: &str,
+    a: &mut Vec<OsString>,
+    f: &mut Vec<String>,
+    next_input: &mut usize,
+    bg_label: &str,
+) -> String {
+    let intro_d = format!("{:.6}", intro.secs);
+    let t_expr = if intro.frames < 2 {
+        format!("{:.6}", intro.end)
+    } else {
+        let scale = intro.end * fps_f64 / (intro.frames - 1) as f64;
+        format!("min(t*{scale:.6}\\,{:.6})", intro.end)
+    };
+    let t_expr_geq = if intro.frames < 2 {
+        format!("{:.6}", intro.end)
+    } else {
+        let scale = intro.end * fps_f64 / (intro.frames - 1) as f64;
+        format!("min(T*{scale:.6}\\,{:.6})", intro.end)
+    };
+    if let Some([r, g, b]) = intro.fill_rgb {
+        f.push(format!("color=c=0x{r:02X}{g:02X}{b:02X}:s={fw}x{fh}:r={rate}:d={intro_d},format=yuv420p,setsar=1[intro0]"));
+    } else {
+        f.push(format!("[{bg_label}_src]trim=duration={intro_d},setpts=PTS-STARTPTS[intro0]"));
+    }
+
+    let mut slot_used: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let mut intro_cur = "intro0".to_string();
+    for (k, sp) in intro.sprites.iter().enumerate() {
+        let (x_expr, _) = lerp_expr(&sp.keys, sp.rect.0, &t_expr, |e| e.x);
+        let (y_expr, _) = lerp_expr(&sp.keys, sp.rect.1, &t_expr, |e| e.y);
+        let (w_expr, w_const) = lerp_expr(&sp.keys, sp.rect.2, &t_expr, |e| e.w);
+        let (h_expr, h_const) = lerp_expr(&sp.keys, sp.rect.3, &t_expr, |e| e.h);
+        let (op_expr, op_const) = lerp_expr(&sp.keys, sp.opacity as f64, &t_expr, |e| e.opacity as f64);
+        let (op_expr_geq, _) = lerp_expr(&sp.keys, sp.opacity as f64, &t_expr_geq, |e| e.opacity as f64);
+
+        if w_const && h_const && op_const {
+            let w_val = sp.keys.first().map_or(sp.rect.2, |e| e.w);
+            let h_val = sp.keys.first().map_or(sp.rect.3, |e| e.h);
+            let op_val = sp.keys.first().map_or(sp.opacity, |e| e.opacity);
+            if w_val < 1.0 || h_val < 1.0 || op_val < 0.004 {
+                continue;
+            }
+        }
+
+        let mut chain = match &sp.source {
+            IntroSpriteSource::Image(path) => {
+                let idx = *next_input;
+                *next_input += 1;
+                a.extend(["-loop", "1", "-framerate", rate, "-t", &intro_d, "-i"].map(OsString::from));
+                a.push(path.as_os_str().to_owned());
+                format!("[{idx}:v]format=rgba,setsar=1")
+            }
+            IntroSpriteSource::Slot(slot_idx) => {
+                let n = slot_used.entry(*slot_idx).or_insert(0);
+                let label = format!("{slot_prefix}{slot_idx}_i{n}");
+                *n += 1;
+                format!("[{label}]trim=duration={intro_d},setpts=PTS-STARTPTS")
+            }
+        };
+        if !w_const || !h_const {
+            chain.push_str(&format!(",scale=w='max(1\\,round({w_expr}))':h='max(1\\,round({h_expr}))':eval=frame:flags=bilinear"));
+        }
+        if !op_const {
+            chain.push_str(&format!(",format=rgba,geq=r='r(X\\,Y)':g='g(X\\,Y)':b='b(X\\,Y)':a='alpha(X\\,Y)*clip({op_expr_geq}\\,0\\,1)'"));
+        } else {
+            let op_val = sp.keys.first().map_or(sp.opacity, |e| e.opacity).clamp(0.0, 1.0);
+            if op_val < 0.996 {
+                chain.push_str(&format!(",format=rgba,colorchannelmixer=aa={op_val:.3}"));
+            }
+        }
+        let sp_label = format!("isp{k}");
+        chain.push_str(&format!("[{sp_label}]"));
+        f.push(chain);
+
+        let next_label = format!("intro{}", k + 1);
+        let enable = if !w_const || !h_const || !op_const {
+            format!(":enable='gte({w_expr}\\,1)*gte({h_expr}\\,1)*gte({op_expr}\\,0.004)'")
+        } else {
+            String::new()
+        };
+        f.push(format!("[{intro_cur}][{sp_label}]overlay=x='{x_expr}':y='{y_expr}':format=yuv420{enable}[{next_label}]"));
+        intro_cur = next_label;
+    }
+    intro_cur
+}
+
+/// Like [`motion_menu_args`], optionally enabling `-hwaccel` on the video slot inputs.
+pub fn motion_menu_args_hw(job: &MotionMenuJob<'_>, hwaccel: Option<&str>) -> Vec<OsString> {
+    motion_menu_args_hw_with_intro(job, hwaccel, None)
+}
+
+/// Like [`motion_menu_args_hw`], optionally compositing the intro inside `-filter_complex`
+/// instead of reading raw RGBA frames from `pipe:0`.
+pub fn motion_menu_args_hw_with_intro(
+    job: &MotionMenuJob<'_>,
+    hwaccel: Option<&str>,
+    intro: Option<&IntroFilter>,
+) -> Vec<OsString> {
     let MotionMenuJob { tv, base, foreground, slots, duration_secs, audio, intro_secs, output } = *job;
+    let effective_intro_secs = intro.map(|i| i.secs).or(intro_secs);
     let d = format!("{duration_secs:.3}");
     let rate = tv.frame_rate();
+    let (fw, fh) = tv.size();
+    let fps_f64 = if tv == TvStandard::Ntsc { 30000.0 / 1001.0 } else { 25.0 };
     let mut a: Vec<OsString> = vec!["-y".into()];
+    if let Some(hw) = hwaccel.filter(|_| !slots.is_empty()) {
+        a.extend(crate::tools::hwaccel_global_args(hw));
+    }
     let still = |a: &mut Vec<OsString>, png: &Path| {
         a.extend(["-loop", "1", "-framerate", rate, "-t", &d, "-i"].map(OsString::from));
         a.push(png.as_os_str().to_owned());
@@ -2041,6 +2424,9 @@ pub fn motion_menu_args(job: &MotionMenuJob<'_>) -> Vec<OsString> {
     still(&mut a, base);
     // Inputs 1..=n: sample clips, looped if the source is shorter than the menu.
     for s in slots {
+        if let Some(hw) = hwaccel {
+            a.extend(crate::tools::hwaccel_per_input_args(hw));
+        }
         a.extend(["-stream_loop", "-1", "-ss", &format!("{:.3}", s.clip.start_secs), "-t", &d, "-i"].map(OsString::from));
         a.push(s.clip.path.as_os_str().to_owned());
     }
@@ -2050,8 +2436,9 @@ pub fn motion_menu_args(job: &MotionMenuJob<'_>) -> Vec<OsString> {
         next_input += 1;
         next_input - 1
     });
-    // Last input: the menu sound (same source for every page) or silence.
+    // Next input: the menu sound (same source for every page) or silence.
     let audio_input = next_input;
+    next_input += 1;
     match audio {
         Some(src) => {
             a.extend(["-stream_loop", "-1", "-ss", &format!("{:.3}", src.start_secs), "-t", &d, "-i"].map(OsString::from));
@@ -2060,41 +2447,64 @@ pub fn motion_menu_args(job: &MotionMenuJob<'_>) -> Vec<OsString> {
         None => a.extend(["-f", "lavfi", "-t", &d, "-i", "anullsrc=r=48000:cl=stereo"].map(OsString::from)),
     }
 
+    let mut slot_counts: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    if let Some(inf) = intro {
+        for sp in &inf.sprites {
+            if let IntroSpriteSource::Slot(idx) = sp.source {
+                *slot_counts.entry(idx).or_insert(0) += 1;
+            }
+        }
+    }
+
     // Filter graph.
-    let mut f: Vec<String> = vec![format!("[0:v]fps={rate},format=rgba,setsar=1[base]")];
+    let mut f: Vec<String> = vec![format!("[0:v]fps={rate},format=yuv420p,setsar=1[base]")];
     let mut cur = "base".to_string();
     for (i, s) in slots.iter().enumerate() {
-        f.push(format!("[{}:v]{},trim=duration={d},setpts=PTS-STARTPTS[clip{i}]", i + 1, dvd_slot_filters(rate, s)));
-        f.push(format!("[{cur}][clip{i}]overlay=x={}:y={}:format=rgb:eof_action=repeat[m{i}]", s.x, s.y));
+        let extra = slot_counts.get(&i).copied().unwrap_or(0);
+        if extra > 0 {
+            let raw = format!("clip{i}_raw");
+            f.push(format!("[{}:v]{},trim=duration={d},setpts=PTS-STARTPTS[{raw}]", i + 1, dvd_slot_filters(rate, s)));
+            let mut outs = format!("[clip{i}]");
+            for n in 0..extra {
+                outs.push_str(&format!("[clip{i}_i{n}]"));
+            }
+            f.push(format!("[{raw}]split={}{outs}", 1 + extra));
+        } else {
+            f.push(format!("[{}:v]{},trim=duration={d},setpts=PTS-STARTPTS[clip{i}]", i + 1, dvd_slot_filters(rate, s)));
+        }
+        f.push(format!("[{cur}][clip{i}]overlay=x={}:y={}:format=yuv420:eof_action=repeat[m{i}]", s.x, s.y));
         cur = format!("m{i}");
     }
     if let Some(fg) = fg_input {
         f.push(format!("[{fg}:v]fps={rate},format=rgba,setsar=1[fg]"));
-        f.push(format!("[{cur}][fg]overlay=0:0:format=rgb[mfg]"));
+        f.push(format!("[{cur}][fg]overlay=0:0:format=yuv420[mfg]"));
         cur = "mfg".into();
     }
     // The intro covers everything below it until its last frame, then the page underneath shows.
-    if intro_secs.is_some() {
+    if let Some(inf) = intro {
+        let intro_out = append_intro_graph(inf, fw, fh, rate, fps_f64, "clip", &mut a, &mut f, &mut next_input, "base");
+        f.push(format!("[{cur}][{intro_out}]overlay=0:0:format=yuv420:eof_action=pass[mi]"));
+        cur = "mi".into();
+    } else if intro_secs.is_some() {
         f.push(format!("[{}:v]setsar=1[intro]", audio_input + 1));
-        f.push(format!("[{cur}][intro]overlay=0:0:format=rgb:eof_action=pass[mi]"));
+        f.push(format!("[{cur}][intro]overlay=0:0:format=yuv420:eof_action=pass[mi]"));
         cur = "mi".into();
     }
     f.push(format!("[{cur}]format=yuv420p,setdar=4/3[vout]"));
     if audio.is_some() {
-        menu_sound_filters(&mut f, audio_input, &d, duration_secs, intro_secs);
+        menu_sound_filters(&mut f, audio_input, &d, duration_secs, effective_intro_secs);
     } else {
         f.push(format!("[{audio_input}:a]asetpts=N/SR/TB[aout]"));
     }
-    // Last input: the intro frames (the caller writes them as `-f rawvideo` to stdin).
-    if intro_secs.is_some() {
-        let (w, h) = tv.size();
+    // Last input: the intro frames (the caller writes them as `-f rawvideo` to stdin) when no filter intro is given.
+    if intro.is_none() && intro_secs.is_some() {
         a.extend(["-f", "rawvideo", "-pix_fmt", "rgba", "-s"].map(OsString::from));
-        a.extend([format!("{w}x{h}"), "-r".into(), rate.into(), "-i".into(), "pipe:0".into()].map(OsString::from));
+        a.extend([format!("{fw}x{fh}"), "-r".into(), rate.into(), "-i".into(), "pipe:0".into()].map(OsString::from));
     }
 
     a.extend(["-filter_complex".into(), f.join(";").into()]);
     a.extend(["-map", "[vout]", "-map", "[aout]", "-t", &d, "-target", tv.ffmpeg_target(), "-aspect", "4:3"].map(OsString::from));
-    if let Some(t) = intro_secs {
+    if let Some(t) = effective_intro_secs {
         // Rounded down like on Blu-ray; a closed GOP so the loop cell never refers back into the intro
         // (the encoder only allows that without scene-change detection).
         a.extend(["-force_key_frames".into(), format!("{:.6}", (t * 1e6).floor() / 1e6).into(), "-flags".into(), "+cgop".into(), "-sc_threshold".into(), "1000000000".into()]);
@@ -2105,18 +2515,10 @@ pub fn motion_menu_args(job: &MotionMenuJob<'_>) -> Vec<OsString> {
 }
 
 /// Filter chain (without labels, ending in RGBA) turning a clip into the pictures of a DVD menu slot.
-/// Square pixels first, so anamorphic sources keep their display aspect.
+/// Single-pass bilinear downscale accounting for display aspect.
 fn dvd_slot_filters(rate: &str, s: &VideoSlot) -> String {
-    let fit = if s.letterbox {
-        format!(
-            "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black",
-            w = s.width,
-            h = s.height
-        )
-    } else {
-        format!("scale={}:{}", s.width, s.height)
-    };
-    format!("fps={rate},scale=trunc(ih*dar/2)*2:ih,setsar=1,{fit},setsar=1,format=rgba")
+    let fit = if s.letterbox { Fit::Contain } else { Fit::Stretch };
+    format!("fps={rate},{},format=rgba", fit_menu_filter(fit, s.width, s.height, 1.0, false, "black"))
 }
 
 /// Helper pass of the DVD intro: the first `frames` pictures of a slot, made exactly like the page
@@ -2237,14 +2639,41 @@ fn rotate_filter(rotation: u32) -> Option<&'static str> {
     }
 }
 
+/// Single-pass ffmpeg scale+fit into `w`×`h` while accounting for `pixel_aspect` (and `sideways`
+/// rotation) directly at the target size instead of scaling at full source resolution first.
+fn fit_menu_filter(fit: Fit, w: u32, h: u32, pixel_aspect: f64, sideways: bool, pad_color: &str) -> String {
+    if fit == Fit::Stretch {
+        return format!("scale={w}:{h}:flags=bilinear,setsar=1");
+    }
+    let eff_dar = if sideways {
+        format!("dar*{pixel_aspect:.6}")
+    } else {
+        format!("dar*{:.6}", 1.0 / pixel_aspect)
+    };
+    match fit {
+        Fit::Stretch => unreachable!(),
+        Fit::Contain => format!(
+            "scale=w='trunc(if(lt({eff_dar},{w}/{h}),{h}*{eff_dar},{w})/2)*2':\
+             h='trunc(if(lt({eff_dar},{w}/{h}),{h},{w}/({eff_dar}))/2)*2':flags=bilinear,setsar=1,\
+             pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color={pad_color}"
+        ),
+        Fit::Cover => format!(
+            "scale=w='ceil(if(gt({eff_dar},{w}/{h}),{h}*{eff_dar},{w})/2)*2':\
+             h='ceil(if(gt({eff_dar},{w}/{h}),{h},{w}/({eff_dar}))/2)*2':flags=bilinear,setsar=1,\
+             crop={w}:{h}"
+        ),
+    }
+}
+
 /// Filter chain (without input label) turning a clip into a video layer's pictures: `width`×`height`
 /// is the layer's box on the frame, rotated clockwise by `rotation`; the result is RGBA.
 fn video_layer_filters(frame: &MenuFrame, rate: &str, width: u32, height: u32, rotation: u32, fit: Fit) -> String {
     // Fit into the unrotated box, then rotate into the layout box.
     let (bw, bh) = if rotation % 180 == 90 { (height, width) } else { (width, height) };
-    // Stretch fills the box as it is; the other fits keep the picture's proportions.
-    let pixels = if fit == Fit::Stretch { "setsar=1".to_string() } else { menu_pixels_for(frame.pixel_aspect, rotation % 180 == 90) };
-    let mut chain = format!("fps={rate},{pixels},{}", fit_filter(fit, bw, bh, "black"));
+    let mut chain = format!(
+        "fps={rate},{}",
+        fit_menu_filter(fit, bw, bh, frame.pixel_aspect, rotation % 180 == 90, "black")
+    );
     if let Some(r) = rotate_filter(rotation) {
         chain.push(',');
         chain.push_str(r);
@@ -2266,6 +2695,20 @@ pub fn intro_slot_stream(frame: &MenuFrame, rate: BdRate, layer: &MenuLayer, fra
     Some(crate::tools::RawStream { args, frame_bytes: *width as usize * *height as usize * 4 })
 }
 
+/// Video source paths used by a custom menu page (background clip + video layers).
+pub fn custom_menu_video_paths(media: &CustomMenuMedia) -> Vec<&Path> {
+    let mut paths = Vec::new();
+    if let MenuBackground::Video { clip, .. } = &media.background {
+        paths.push(clip.path.as_path());
+    }
+    for layer in &media.layers {
+        if let MenuLayer::Video { clip, .. } = layer {
+            paths.push(clip.path.as_path());
+        }
+    }
+    paths
+}
+
 /// Arguments compiling a custom (menu editor) page: the background (colour, still or clip,
 /// optionally Gaussian-blurred), then every layer in order – transparent PNGs with the static
 /// elements and moving clips at their boxes (fitted, rotated in 90° steps, faded by their
@@ -2280,9 +2723,43 @@ pub fn custom_menu_args(
     intro_secs: Option<f64>,
     output: &Path,
 ) -> Vec<OsString> {
+    custom_menu_args_hw(tv, frame, media, duration_secs, audio, intro_secs, None, output)
+}
+
+/// Like [`custom_menu_args`], optionally enabling `-hwaccel` on the video inputs.
+#[allow(clippy::too_many_arguments)]
+pub fn custom_menu_args_hw(
+    tv: TvStandard,
+    frame: &MenuFrame,
+    media: &CustomMenuMedia,
+    duration_secs: f64,
+    audio: Option<&ClipSource>,
+    intro_secs: Option<f64>,
+    hwaccel: Option<&str>,
+    output: &Path,
+) -> Vec<OsString> {
+    custom_menu_args_hw_with_intro(tv, frame, media, duration_secs, audio, intro_secs, None, hwaccel, output)
+}
+
+/// Like [`custom_menu_args_hw`], optionally compositing the intro inside `-filter_complex`
+/// instead of reading raw RGBA frames from `pipe:0`.
+#[allow(clippy::too_many_arguments)]
+pub fn custom_menu_args_hw_with_intro(
+    tv: TvStandard,
+    frame: &MenuFrame,
+    media: &CustomMenuMedia,
+    duration_secs: f64,
+    audio: Option<&ClipSource>,
+    intro_secs: Option<f64>,
+    intro: Option<&IntroFilter>,
+    hwaccel: Option<&str>,
+    output: &Path,
+) -> Vec<OsString> {
+    let effective_intro_secs = intro.map(|i| i.secs).or(intro_secs);
+    let fps_f64 = if tv == TvStandard::Ntsc { 30000.0 / 1001.0 } else { 25.0 };
     let d = format!("{duration_secs:.3}");
     let (dar, aspect) = if frame.is_wide() { ("16/9", "16:9") } else { ("4/3", "4:3") };
-    let mut a = custom_menu_graph(frame, tv.frame_rate(), media, duration_secs, audio, dar, intro_secs);
+    let mut a = custom_menu_graph(frame, tv.frame_rate(), fps_f64, media, duration_secs, audio, dar, intro_secs, intro, hwaccel);
     a.extend(
         [
             "-map", "[vout]", "-map", "[aout]", "-t", &d, "-target", tv.ffmpeg_target(), "-aspect", aspect,
@@ -2290,7 +2767,7 @@ pub fn custom_menu_args(
         ]
         .map(OsString::from),
     );
-    if let Some(t) = intro_secs {
+    if let Some(t) = effective_intro_secs {
         a.extend([
             "-force_key_frames".into(),
             format!("expr:gte(t,{:.3})", t).into(),
@@ -2321,14 +2798,47 @@ pub fn bd_custom_menu_args(
     intro_secs: Option<f64>,
     output: &Path,
 ) -> Vec<OsString> {
+    bd_custom_menu_args_hw(frame, rate, media, duration_secs, audio, intro_secs, None, output)
+}
+
+/// Like [`bd_custom_menu_args`], optionally enabling `-hwaccel` on the video inputs.
+#[allow(clippy::too_many_arguments)]
+pub fn bd_custom_menu_args_hw(
+    frame: &MenuFrame,
+    rate: BdRate,
+    media: &CustomMenuMedia,
+    duration_secs: f64,
+    audio: Option<&ClipSource>,
+    intro_secs: Option<f64>,
+    hwaccel: Option<&str>,
+    output: &Path,
+) -> Vec<OsString> {
+    bd_custom_menu_args_hw_with_intro(frame, rate, media, duration_secs, audio, intro_secs, None, hwaccel, output)
+}
+
+/// Like [`bd_custom_menu_args_hw`], optionally compositing the intro inside `-filter_complex`
+/// instead of reading raw RGBA frames from `pipe:0`.
+#[allow(clippy::too_many_arguments)]
+pub fn bd_custom_menu_args_hw_with_intro(
+    frame: &MenuFrame,
+    rate: BdRate,
+    media: &CustomMenuMedia,
+    duration_secs: f64,
+    audio: Option<&ClipSource>,
+    intro_secs: Option<f64>,
+    intro: Option<&IntroFilter>,
+    hwaccel: Option<&str>,
+    output: &Path,
+) -> Vec<OsString> {
+    let effective_intro_secs = intro.map(|i| i.secs).or(intro_secs);
     let d = format!("{duration_secs:.3}");
-    let mut a = custom_menu_graph(frame, &rate.ffmpeg(), media, duration_secs, audio, "16/9", intro_secs);
+    let mut a = custom_menu_graph(frame, &rate.ffmpeg(), rate.fps_f64(), media, duration_secs, audio, "16/9", intro_secs, intro, hwaccel);
     let mut x264 = String::from("slices=4:b-pyramid=strict:nal-hrd=vbr:aud=1:open-gop=0:weightp=1");
     if rate.fake_interlaced {
         x264.push_str(":fake-interlaced=1:pic-struct=1");
     }
     a.extend(["-map", "[vout]", "-map", "[aout]", "-t", &d].map(OsString::from));
-    if let Some(t) = intro_secs {
+    if let Some(t) = effective_intro_secs {
         // Rounded down: the keyframe lands on the first frame at or after the mark, never one later.
         a.extend(["-force_key_frames".into(), format!("{:.6}", (t * 1e6).floor() / 1e6).into()]);
     }
@@ -2341,9 +2851,9 @@ pub fn bd_custom_menu_args(
     a
 }
 
-/// `-loop`ed still picture input.
-fn still_input(a: &mut Vec<OsString>, rate: &str, d: &str, png: &Path) {
-    a.extend(["-loop", "1", "-framerate", rate, "-t", d, "-i"].map(OsString::from));
+/// Single-frame still input (looped in the filtergraph after static filters so it's decoded/blurred once).
+fn single_still_input(a: &mut Vec<OsString>, rate: &str, png: &Path) {
+    a.extend(["-framerate", rate, "-i"].map(OsString::from));
     a.push(png.as_os_str().to_owned());
 }
 
@@ -2356,7 +2866,15 @@ fn clip_input_args(a: &mut Vec<OsString>, d: &str, clip: &ClipSource) {
 /// The page background: colour, still or clip (optionally blurred) plus its shading. Pushes input 0
 /// onto `a` and the filters onto `f`; the result is the RGBA stream `[bg]`. Used by the page graph
 /// and by the intro's helper pass, so both make the same pictures.
-fn background_chain(frame: &MenuFrame, rate: &str, media: &CustomMenuMedia, d: &str, a: &mut Vec<OsString>, f: &mut Vec<String>) {
+fn background_chain(
+    frame: &MenuFrame,
+    rate: &str,
+    media: &CustomMenuMedia,
+    d: &str,
+    hwaccel: Option<&str>,
+    a: &mut Vec<OsString>,
+    f: &mut Vec<String>,
+) {
     let (fw, fh) = (frame.width, frame.height);
     let square = menu_pixels_for(frame.pixel_aspect, false);
     let blur = |b: f32| if b > 0.0 { format!(",gblur=sigma={b:.1}") } else { String::new() };
@@ -2376,19 +2894,31 @@ fn background_chain(frame: &MenuFrame, rate: &str, media: &CustomMenuMedia, d: &
             f.push(format!("[0:v]{pre}format=rgba{post_rgba},setsar=1[{bg_label}]"));
         }
         MenuBackground::Image { path, blur: b } => {
-            still_input(a, rate, d, path);
+            single_still_input(a, rate, path);
             f.push(format!(
-                "[0:v]fps={rate},{square},{}{}{pre_rgba},format=rgba{post_rgba},setsar=1[{bg_label}]",
+                "[0:v]{square},{}{}{pre_rgba},format=rgba{post_rgba},setsar=1,loop=loop=-1:size=1,trim=duration={d},setpts=N/FRAME_RATE/TB[{bg_label}]",
                 fit_filter(Fit::Cover, fw, fh, "black"),
                 blur(*b)
             ));
         }
         MenuBackground::Video { clip, blur: b } => {
+            if let Some(hw) = hwaccel {
+                a.extend(crate::tools::hwaccel_per_input_args(hw));
+            }
             clip_input_args(a, d, clip);
+            // Blur at half resolution and bilinear-upscale (4x fewer pixels for gblur, visually identical).
+            let video_chain = if *b > 0.0 {
+                let (hw, hh) = ((fw / 2) & !1, (fh / 2) & !1);
+                format!(
+                    "{},gblur=sigma={:.1},scale={fw}:{fh}:flags=bilinear",
+                    fit_menu_filter(Fit::Cover, hw, hh, frame.pixel_aspect, false, "black"),
+                    *b * 0.5
+                )
+            } else {
+                fit_menu_filter(Fit::Cover, fw, fh, frame.pixel_aspect, false, "black")
+            };
             f.push(format!(
-                "[0:v]fps={rate},{square},{}{}{pre_rgba},format=rgba{post_rgba},setsar=1,trim=duration={d},setpts=PTS-STARTPTS[{bg_label}]",
-                fit_filter(Fit::Cover, fw, fh, "black"),
-                blur(*b)
+                "[0:v]fps={rate},{video_chain}{pre_rgba},format=rgba{post_rgba},setsar=1,trim=duration={d},setpts=PTS-STARTPTS[{bg_label}]"
             ));
         }
     }
@@ -2400,7 +2930,7 @@ fn background_chain(frame: &MenuFrame, rate: &str, media: &CustomMenuMedia, d: &
              geq=r=0:g=0:b=0:a='215*clip((Y/H-0.35)/0.65\\,0\\,1)',\
              loop=loop=-1:size=1,trim=duration={d},setpts=N/FRAME_RATE/TB[shade]"
         ));
-        f.push("[bg0][shade]overlay=0:0:format=rgb[bg]".to_string());
+        f.push("[bg0][shade]overlay=0:0:format=yuv420[bg]".to_string());
     }
 }
 
@@ -2413,7 +2943,7 @@ pub fn intro_background_stream(frame: &MenuFrame, rate: BdRate, media: &CustomMe
     let d = format!("{:.3}", frames as f64 / rate.fps_f64() + 1.0);
     let mut a: Vec<OsString> = Vec::new();
     let mut f: Vec<String> = Vec::new();
-    background_chain(frame, &rate_s, media, &d, &mut a, &mut f);
+    background_chain(frame, &rate_s, media, &d, None, &mut a, &mut f);
     a.extend(["-filter_complex".into(), f.join(";").into()]);
     a.extend(["-map", "[bg]", "-frames:v"].map(OsString::from));
     a.extend([frames.to_string().into(), "-f".into(), "rawvideo".into(), "-pix_fmt".into(), "rgba".into(), "pipe:1".into()]);
@@ -2443,70 +2973,113 @@ fn menu_sound_filters(f: &mut Vec<String>, audio_input: usize, d: &str, duration
 
 /// Inputs and `-filter_complex` of a custom menu (everything before the output options);
 /// the graph ends in `[vout]` and `[aout]`.
+#[allow(clippy::too_many_arguments)]
 fn custom_menu_graph(
     frame: &MenuFrame,
     rate: &str,
+    fps_f64: f64,
     media: &CustomMenuMedia,
     duration_secs: f64,
     audio: Option<&ClipSource>,
     dar: &str,
     intro_secs: Option<f64>,
+    intro: Option<&IntroFilter>,
+    hwaccel: Option<&str>,
 ) -> Vec<OsString> {
+    let effective_intro_secs = intro.map(|i| i.secs).or(intro_secs);
     let d = format!("{duration_secs:.3}");
     let (fw, fh) = (frame.width, frame.height);
     let mut a: Vec<OsString> = vec!["-y".into()];
-    let still = |a: &mut Vec<OsString>, png: &Path| still_input(a, rate, &d, png);
-    let clip_input = |a: &mut Vec<OsString>, clip: &ClipSource| clip_input_args(a, &d, clip);
+    let has_video = matches!(media.background, MenuBackground::Video { .. })
+        || media.layers.iter().any(|l| matches!(l, MenuLayer::Video { .. }));
+    if let Some(hw) = hwaccel.filter(|_| has_video) {
+        a.extend(crate::tools::hwaccel_global_args(hw));
+    }
     let mut f: Vec<String> = Vec::new();
 
     // Input 0: background, then the shading over it (ends in `[bg]`).
-    background_chain(frame, rate, media, &d, &mut a, &mut f);
+    background_chain(frame, rate, media, &d, hwaccel, &mut a, &mut f);
+
+    let mut slot_counts: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let split_bg = intro.is_some_and(|inf| inf.fill_rgb.is_none());
+    if split_bg {
+        f.push("[bg]split=2[bg_main][bg_src]".to_string());
+    }
+    if let Some(inf) = intro {
+        for sp in &inf.sprites {
+            if let IntroSpriteSource::Slot(idx) = sp.source {
+                *slot_counts.entry(idx).or_insert(0) += 1;
+            }
+        }
+    }
 
     // Inputs 1..=n: layers, overlaid bottom to top.
-    let mut cur = "bg".to_string();
+    let mut cur = if split_bg { "bg_main".to_string() } else { "bg".to_string() };
     for (i, layer) in media.layers.iter().enumerate() {
         let input = i + 1;
+        let extra = slot_counts.get(&i).copied().unwrap_or(0);
         match layer {
             MenuLayer::Image(png) => {
-                still(&mut a, png);
-                f.push(format!("[{input}:v]fps={rate},format=rgba,setsar=1[l{i}]"));
-                f.push(format!("[{cur}][l{i}]overlay=0:0:format=rgb[m{i}]"));
+                single_still_input(&mut a, rate, png);
+                f.push(format!("[{input}:v]format=rgba,setsar=1,loop=loop=-1:size=1,trim=duration={d},setpts=N/FRAME_RATE/TB[l{i}]"));
+                f.push(format!("[{cur}][l{i}]overlay=0:0:format=yuv420[m{i}]"));
             }
             MenuLayer::Video { clip, x, y, width, height, rotation, fit, opacity } => {
-                clip_input(&mut a, clip);
+                if let Some(hw) = hwaccel {
+                    a.extend(crate::tools::hwaccel_per_input_args(hw));
+                }
+                clip_input_args(&mut a, &d, clip);
                 let mut chain = format!("[{input}:v]{}", video_layer_filters(frame, rate, *width, *height, *rotation, *fit));
                 if *opacity < 1.0 {
                     chain.push_str(&format!(",colorchannelmixer=aa={:.3}", opacity.clamp(0.0, 1.0)));
                 }
-                chain.push_str(&format!(",trim=duration={d},setpts=PTS-STARTPTS[l{i}]"));
-                f.push(chain);
-                f.push(format!("[{cur}][l{i}]overlay=x={x}:y={y}:format=rgb:eof_action=repeat[m{i}]"));
+                if extra > 0 {
+                    let raw = format!("l{i}_raw");
+                    chain.push_str(&format!(",trim=duration={d},setpts=PTS-STARTPTS[{raw}]"));
+                    f.push(chain);
+                    let mut outs = format!("[l{i}]");
+                    for n in 0..extra {
+                        outs.push_str(&format!("[l{i}_i{n}]"));
+                    }
+                    f.push(format!("[{raw}]split={}{outs}", 1 + extra));
+                } else {
+                    chain.push_str(&format!(",trim=duration={d},setpts=PTS-STARTPTS[l{i}]"));
+                    f.push(chain);
+                }
+                f.push(format!("[{cur}][l{i}]overlay=x={x}:y={y}:format=yuv420:eof_action=repeat[m{i}]"));
             }
         }
         cur = format!("m{i}");
     }
-    // The intro covers everything below it until its last frame, then the page underneath shows.
+    // Next input: the menu sound or silence (must precede intro PNG inputs in `a` so `audio_input` matches).
     let audio_input = media.layers.len() + 1;
-    if intro_secs.is_some() {
-        f.push(format!("[{}:v]setsar=1[intro]", audio_input + 1));
-        f.push(format!("[{cur}][intro]overlay=0:0:format=rgb:eof_action=pass[mi]"));
-        cur = "mi".to_string();
-    }
-    f.push(format!("[{cur}]format=yuv420p,setdar={dar}[vout]"));
-
-    // Next input: the menu sound or silence.
+    let mut next_input = audio_input + 1;
+    let mut af: Vec<String> = Vec::new();
     match audio {
         Some(src) => {
-            clip_input(&mut a, src);
-            menu_sound_filters(&mut f, audio_input, &d, duration_secs, intro_secs);
+            clip_input_args(&mut a, &d, src);
+            menu_sound_filters(&mut af, audio_input, &d, duration_secs, effective_intro_secs);
         }
         None => {
             a.extend(["-f", "lavfi", "-t", &d, "-i", "anullsrc=r=48000:cl=stereo"].map(OsString::from));
-            f.push(format!("[{audio_input}:a]asetpts=N/SR/TB[aout]"));
+            af.push(format!("[{audio_input}:a]asetpts=N/SR/TB[aout]"));
         }
     }
+    // The intro covers everything below it until its last frame, then the page underneath shows.
+    if let Some(inf) = intro {
+        let intro_out = append_intro_graph(inf, fw, fh, rate, fps_f64, "l", &mut a, &mut f, &mut next_input, "bg");
+        f.push(format!("[{cur}][{intro_out}]overlay=0:0:format=yuv420:eof_action=pass[mi]"));
+        cur = "mi".to_string();
+    } else if intro_secs.is_some() {
+        f.push(format!("[{audio_input_plus_one}:v]setsar=1[intro]", audio_input_plus_one = audio_input + 1));
+        f.push(format!("[{cur}][intro]overlay=0:0:format=yuv420:eof_action=pass[mi]"));
+        cur = "mi".to_string();
+    }
+    f.push(format!("[{cur}]format=yuv420p,setdar={dar}[vout]"));
+    f.extend(af);
+
     // Last input: the intro frames (the caller writes them as `-f rawvideo` to stdin).
-    if intro_secs.is_some() {
+    if intro.is_none() && intro_secs.is_some() {
         a.extend(["-f", "rawvideo", "-pix_fmt", "rgba", "-s"].map(OsString::from));
         a.extend([format!("{fw}x{fh}"), "-r".into(), rate.to_string(), "-i".into(), "pipe:0".into()].map(OsString::from));
     }
@@ -2763,8 +3336,8 @@ mod tests {
         // The menu sound is its own input (4 = after base, 2 clips, foreground), not a slot clip.
         assert!(s.contains("-stream_loop -1 -ss 30.000 -t 25.000 -i title1.mkv"));
         // Letterboxed and stretched slots, overlaid at the template coordinates.
-        assert!(s.contains("scale=174:139:force_original_aspect_ratio=decrease,pad=174:139"));
-        assert!(s.contains("[2:v]fps=25,scale=trunc(ih*dar/2)*2:ih,setsar=1,scale=174:139,setsar=1"));
+        assert!(s.contains("pad=174:139:(ow-iw)/2:(oh-ih)/2:color=black"));
+        assert!(s.contains("[2:v]fps=25,scale=174:139:flags=bilinear,setsar=1"));
         assert!(s.contains("[base][clip0]overlay=x=95:y=106"));
         assert!(s.contains("[m0][clip1]overlay=x=273:y=106"));
         // Foreground (frames, captions) goes on top, then the menu sound with fades.
@@ -2874,15 +3447,16 @@ mod tests {
             .map(|n| a.find(&format!("-i {n}")).unwrap_or_else(|| panic!("{n} missing: {a}")))
             .collect();
         assert!(order.windows(2).all(|w| w[0] < w[1]), "{a}");
-        // Square pixels, then the PAL menu pixel shape (15/16 horizontally), then the fit.
-        assert!(a.contains("[0:v]fps=25,scale=trunc(ih*dar*0.937500/2)*2:ih,setsar=1,scale=720:576:force_original_aspect_ratio=increase,crop=720:576,gblur=sigma=8.0"), "{a}");
+        // Square pixels, then the PAL menu pixel shape (15/16 horizontally), then the fit, looped once.
+        assert!(a.contains("[0:v]scale=trunc(ih*dar*0.937500/2)*2:ih,setsar=1,scale=720:576:force_original_aspect_ratio=increase,crop=720:576,gblur=sigma=8.0"), "{a}");
         // Rotated by 90°: the height becomes the horizontal, so it is squeezed; fitted into
-        // 90x160, then transposed into the 160x90 box.
-        assert!(a.contains("scale=trunc(ih*dar/2)*2:trunc(ih*0.937500/2)*2,setsar=1,scale=90:160:force_original_aspect_ratio=increase,crop=90:160,transpose=1"), "{a}");
+        // 90x160 in a single scale pass, then transposed into the 160x90 box.
+        assert!(a.contains("dar*1.066667"), "{a}");
+        assert!(a.contains("crop=90:160,transpose=1"), "{a}");
         assert_eq!(menu_pixels(TvStandard::Ntsc, false), "scale=trunc(ih*dar*1.125000/2)*2:ih,setsar=1", "NTSC pixels are narrow");
         assert!(a.contains("colorchannelmixer=aa=0.500"), "{a}");
-        assert!(a.contains("[l1]overlay=x=100:y=200:format=rgb:eof_action=repeat[m1]"), "{a}");
-        assert!(a.contains("[m1][l2]overlay=0:0:format=rgb[m2];[m2]format=yuv420p,setdar=4/3[vout]"), "{a}");
+        assert!(a.contains("[l1]overlay=x=100:y=200:format=yuv420:eof_action=repeat[m1]"), "{a}");
+        assert!(a.contains("[m1][l2]overlay=0:0:format=yuv420[m2];[m2]format=yuv420p,setdar=4/3[vout]"), "{a}");
         assert!(a.contains("[4:a:0]aresample=48000"), "{a}");
         assert!(a.contains("-t 20.000 -target pal-dvd"), "{a}");
 
@@ -2899,14 +3473,14 @@ mod tests {
             joined(&custom_menu_args(TvStandard::Pal, &MenuFrame::from(TvStandard::Pal), &m, 20.0, None, None, Path::new("m.mpg")))
         };
         let a = with(BackgroundOverlay::Vignette);
-        assert!(a.contains("gblur=sigma=8.0,vignette=angle=PI/4,format=rgba,setsar=1[bg]"), "{a}");
+        assert!(a.contains("gblur=sigma=8.0,vignette=angle=PI/4,format=rgba,setsar=1,loop=loop=-1:size=1,trim=duration=20.000,setpts=N/FRAME_RATE/TB[bg]"), "{a}");
         let a = with(BackgroundOverlay::Dim);
-        assert!(a.contains("format=rgba,colorchannelmixer=rr=0.6:gg=0.6:bb=0.6,setsar=1[bg]"), "{a}");
+        assert!(a.contains("format=rgba,colorchannelmixer=rr=0.6:gg=0.6:bb=0.6,setsar=1,loop=loop=-1:size=1,trim=duration=20.000,setpts=N/FRAME_RATE/TB[bg]"), "{a}");
         let a = with(BackgroundOverlay::BottomDark);
-        assert!(a.contains("setsar=1[bg0]"), "{a}");
+        assert!(a.contains("setsar=1,loop=loop=-1:size=1,trim=duration=20.000,setpts=N/FRAME_RATE/TB[bg0]"), "{a}");
         assert!(a.contains("color=c=black:s=720x576:r=25:d=0.04,format=rgba,geq=r=0:g=0:b=0:a='215*clip((Y/H-0.35)/0.65\\,0\\,1)',loop=loop=-1:size=1,trim=duration=20.000"), "{a}");
         // The shaded background is what the first layer goes onto.
-        assert!(a.contains("[bg0][shade]overlay=0:0:format=rgb[bg];") && a.contains("[bg][l0]overlay"), "{a}");
+        assert!(a.contains("[bg0][shade]overlay=0:0:format=yuv420[bg];") && a.contains("[bg][l0]overlay"), "{a}");
 
         // Custom menu with intro: forced closed GOP at intro split boundary
         let intro_args = joined(&custom_menu_args(TvStandard::Pal, &MenuFrame::from(TvStandard::Pal), &still, 23.0, None, Some(3.0), Path::new("m.mpg")));
@@ -3560,7 +4134,7 @@ mod tests {
         // The intro is the last input, read from stdin as raw RGBA, and covers the page until it ends.
         assert!(a.contains("-f rawvideo -pix_fmt rgba -s 1920x1080 -r 24000/1001 -i pipe:0"), "{a}");
         assert!(a.ends_with("m.mkv") && a.rfind("pipe:0") > a.rfind("music.mp3"), "{a}");
-        assert!(a.contains("[3:v]setsar=1[intro];[m0][intro]overlay=0:0:format=rgb:eof_action=pass[mi];[mi]format=yuv420p"), "{a}");
+        assert!(a.contains("[3:v]setsar=1[intro];[m0][intro]overlay=0:0:format=yuv420:eof_action=pass[mi];[mi]format=yuv420p"), "{a}");
         // A keyframe where the loop starts (rounded down to the microsecond).
         assert!(a.contains("-force_key_frames 3.003000"), "{a}");
         // The exact crossfade of the plan: clip tail -> sound at [T-X, T], no fade-out.
@@ -3608,7 +4182,7 @@ mod tests {
         let a = joined(&s.args);
         // The very filters of the page graph, then raw frames of the first 75 pictures.
         let page = joined(&bd_custom_menu_args(&frame, rate, &media, 10.0, None, None, Path::new("m.mkv")));
-        let chain = "[0:v]fps=25,scale=trunc(ih*dar*1.000000/2)*2:ih,setsar=1,scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,gblur=sigma=8.0,format=rgba,colorchannelmixer=rr=0.6:gg=0.6:bb=0.6,setsar=1[bg]";
+        let chain = "[0:v]scale=trunc(ih*dar*1.000000/2)*2:ih,setsar=1,scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,gblur=sigma=8.0,format=rgba,colorchannelmixer=rr=0.6:gg=0.6:bb=0.6,setsar=1,loop=loop=-1:size=1";
         assert!(a.contains(chain) && page.contains(chain), "{a}");
         assert!(a.ends_with("-map [bg] -frames:v 75 -f rawvideo -pix_fmt rgba pipe:1"), "{a}");
         // A clip background loops from its own start; the shading is part of the chain.
@@ -3618,7 +4192,7 @@ mod tests {
             layers: vec![],
         };
         let a = joined(&intro_background_stream(&frame, rate, &clip, 75).args);
-        assert!(a.starts_with("-stream_loop -1 -ss 4.000 -t ") && a.contains("[bg0][shade]overlay=0:0:format=rgb[bg]"), "{a}");
+        assert!(a.starts_with("-stream_loop -1 -ss 4.000 -t ") && a.contains("[bg0][shade]overlay=0:0:format=yuv420[bg]"), "{a}");
     }
 
     #[test]
@@ -4037,6 +4611,92 @@ mod tests {
         assert!(xml_sup.contains("title_01_s2"), "{xml_sup}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fast_scale_overrides_filter_with_bilinear() {
+        let vp: VideoProcessing = serde_json::from_str("{}").unwrap();
+        assert!(!vp.fast_scale);
+        let parsed: VideoProcessing = serde_json::from_str(r#"{"filter":"lanczos","fastScale":true}"#).unwrap();
+        assert!(parsed.fast_scale);
+
+        let v = video(1920, 1080, 16.0 / 9.0, "progressive");
+        let dvd_vf = video_filter(&v, Aspect::Wide, TvStandard::Pal, Resolution::FullD1, parsed);
+        assert!(dvd_vf.contains("scale=720:576:flags=bilinear:"), "{dvd_vf}");
+        let bd_vf = bd_video_filter(&v, BdRate { fps: (25, 1), fake_interlaced: false }, Resolution::Hd1080, parsed);
+        assert!(bd_vf.contains("scale=1920:1080:flags=bilinear:"), "{bd_vf}");
+    }
+
+    #[test]
+    fn gpu_scale_eligibility_and_filter_chains() {
+        let v = VideoStream { pix_fmt: "yuv420p".into(), ..video(1920, 1080, 16.0 / 9.0, "progressive") };
+        let vp = VideoProcessing::default();
+        assert!(can_gpu_scale(&v, vp, "cuda"));
+        assert!(can_gpu_scale(&v, vp, "qsv"));
+        assert!(!can_gpu_scale(&v, vp, "d3d11va"));
+        assert!(!can_gpu_scale(&v, vp, "vaapi"));
+
+        // CPU-only source conditions disable GPU scale.
+        assert!(!can_gpu_scale(&VideoStream { crop: Some(crate::probe::CropRect { x: 0, y: 10, w: 1920, h: 1060 }), ..v.clone() }, vp, "cuda"));
+        assert!(!can_gpu_scale(&VideoStream { field_order: "tt".into(), ..v.clone() }, vp, "cuda"));
+        assert!(!can_gpu_scale(&v, VideoProcessing { deinterlace: Deinterlace::Yadif, ..vp }, "cuda"));
+        assert!(!can_gpu_scale(&VideoStream { hdr: true, ..v.clone() }, vp, "cuda"));
+        assert!(!can_gpu_scale(&v, VideoProcessing { denoise: Some(2.0), ..vp }, "cuda"));
+        assert!(!can_gpu_scale(&VideoStream { pix_fmt: "yuv420p10le".into(), ..v.clone() }, vp, "cuda"));
+        assert!(!can_gpu_scale(&v, VideoProcessing { scale: ScaleMode::PanScan, ..vp }, "cuda"));
+
+        let scope = VideoStream { pix_fmt: "yuv420p".into(), ..video(1920, 800, 2.4, "progressive") };
+        let cuda_dvd = gpu_video_filter(&scope, Aspect::Wide, TvStandard::Pal, Resolution::FullD1, vp, "cuda");
+        assert_eq!(
+            cuda_dvd,
+            "scale_cuda=w=720:h=426:interp_algo=bicubic:format=nv12,hwdownload,format=nv12,fps=25,scale=out_color_matrix=bt601:out_range=tv,pad=720:576:(ow-iw)/2:(oh-ih)/2:black,setdar=16/9,format=yuv420p"
+        );
+        let qsv_bd = gpu_bd_video_filter(&scope, BdRate { fps: (24000, 1001), fake_interlaced: false }, Resolution::Hd1080, vp, "qsv");
+        assert_eq!(
+            qsv_bd,
+            "scale_qsv=w=1920:h=800:format=nv12,hwdownload,format=nv12,fps=24000/1001,scale=out_color_matrix=bt709:out_range=tv,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black,setsar=1,format=yuv420p"
+        );
+
+        let info = MediaInfo {
+            path: "in.mkv".into(),
+            duration_secs: 60.0,
+            video: Some(scope.clone()),
+            audio: vec![],
+            subtitles: vec![],
+            chapters: vec![],
+            trim: None,
+            audio_names: Default::default(),
+        };
+        let dvd_job = EncodeJob {
+            info: &info,
+            audio: vec![],
+            subtitles: vec![],
+            video_kbps: 5000,
+            aspect: Aspect::Wide,
+            dir: PathBuf::from("."),
+            stem: "t01".into(),
+            two_pass: false,
+            fast: false,
+            tv: TvStandard::Pal,
+            resolution: Resolution::FullD1,
+            video: vp,
+            hwaccel: Some("cuda"),
+            audio_mode: AudioMode::Auto,
+            ac3_kbps: 0,
+            audio_modes: vec![],
+            audio_filters: vec![],
+            copy_video: false,
+            subtitle_style: textsub::SubtitleStyle::default(),
+        };
+        let dvd_args = strings(dvd_job.encode_args_with("out.mpg", true));
+        assert!(dvd_args.contains("-hwaccel cuda -hwaccel_output_format cuda -i in.mkv"), "{dvd_args}");
+        assert!(dvd_args.contains("scale_cuda=w=720:h=426:interp_algo=bicubic:format=nv12,hwdownload,format=nv12"), "{dvd_args}");
+
+        let bd_info_val = MediaInfo { video: Some(scope.clone()), ..bd_info() };
+        let bd_job = BdEncodeJob { hwaccel: Some("qsv"), ..bd_job(&bd_info_val) };
+        let bd_args = strings(bd_job.encode_args_with("out.mkv", true));
+        assert!(bd_args.contains("-hwaccel qsv -hwaccel_output_format qsv -i in.mkv"), "{bd_args}");
+        assert!(bd_args.contains("scale_qsv=w=1920:h=800:format=nv12,hwdownload,format=nv12"), "{bd_args}");
     }
 
 }

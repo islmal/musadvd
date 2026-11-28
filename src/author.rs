@@ -1513,6 +1513,18 @@ fn title_pgc(layout: &DvdLayout, t: &TitleSpec, back: &str) -> Result<crate::dvd
 /// Authors the DVD-Video structure of `layout` into `dest` (`VIDEO_TS`, `AUDIO_TS`), reading the
 /// menu and title program streams from `work`. Replaces dvdauthor; the output is byte-identical.
 pub fn author_dvd(layout: &DvdLayout, work: &std::path::Path, dest: &std::path::Path) -> Result<AuthorLog, AuthorError> {
+    author_dvd_with_premuxed(layout, work, dest, Vec::new())
+}
+
+/// Like [`author_dvd`], but skips `find_vobus` for any titleset whose `VTS_xx_1.VOB`..`VTS_xx_n.VOB`
+/// were already streamed directly during Phase 2 (`PreMuxedTitleset`), writing `IFO`/`BUP` and
+/// running `fix_vobus` in-place.
+pub fn author_dvd_with_premuxed(
+    layout: &DvdLayout,
+    work: &std::path::Path,
+    dest: &std::path::Path,
+    mut premuxed: Vec<Option<crate::dvd_mux::PreMuxedTitleset>>,
+) -> Result<AuthorLog, AuthorError> {
     use crate::dvd_mux as mux;
     use crate::ifo;
     if layout.titlesets.is_empty() {
@@ -1531,44 +1543,67 @@ pub fn author_dvd(layout: &DvdLayout, work: &std::path::Path, dest: &std::path::
     let pages = layout.vmgm_menus.len();
     let titles = layout.titlesets.len();
     let opts = layout.playback;
+    premuxed.resize_with(titles, || None);
 
-    let mut summaries = Vec::new();
-    for (i, ts) in layout.titlesets.iter().enumerate() {
-        let back = if pages == 0 {
-            post_without_main_menu(!ts.menus.is_empty(), opts, ts.title.after_playback).to_string()
-        } else {
-            format!("call vmgm menu {};", dispatcher_menu(pages, i + 1))
-        };
-        let mut menus = menu_pgcs(&ts.menus, Domain::Vtsm, "", layout.tv, &layout.menu_aspect)?;
-        let mut tset = title_pgc(layout, &ts.title, &back)?;
-        menus.validate()?;
-        menus.create_vobs();
-        menus.force_entry(0x80);
-        menus.force_entry(0x08);
-        tset.validate()?;
-        tset.create_vobs();
-        let files = mux::VobFiles { dir: video_ts.clone(), base: format!("VTS_{:02}", i + 1), single: false };
-        if !menus.vg.vobs.is_empty() {
-            mux::find_vobus(work, Some(&files), &mut menus, &mut log)?;
-            mux::mark_chapters(&mut menus, &mut log)?;
-            mux::set_attributes(&mut menus)?;
-        }
-        mux::find_vobus(work, Some(&files), &mut tset, &mut log)?;
-        mux::mark_chapters(&mut tset, &mut log)?;
-        mux::set_attributes(&mut tset)?;
-        if menus.vg.vobs.is_empty() {
-            menus.vg.vd = tset.vg.vd;
-        }
-        let ifo_bytes = ifo::write_vts_ifo(&menus, &tset)?;
-        for ext in ["IFO", "BUP"] {
-            std::fs::write(video_ts.join(format!("VTS_{:02}_0.{ext}", i + 1)), &ifo_bytes)?;
-        }
-        let ws = ifo::Workset { menus: &menus, titles: Some(&tset) };
-        if !menus.vg.vobs.is_empty() {
-            mux::fix_vobus(&files, &menus, &|p| ws.context(&menus, Some(p)))?;
-        }
-        mux::fix_vobus(&files, &tset, &|p| ws.context(&tset, Some(p)))?;
-        summaries.push(ifo::scan_ifo(&ifo_bytes));
+    use rayon::prelude::*;
+    let ts_results = layout
+        .titlesets
+        .par_iter()
+        .zip(premuxed.into_par_iter())
+        .enumerate()
+        .map(|(i, (ts, pm))| -> Result<_, AuthorError> {
+            let mut ts_log = Vec::new();
+            let back = if pages == 0 {
+                post_without_main_menu(!ts.menus.is_empty(), opts, ts.title.after_playback).to_string()
+            } else {
+                format!("call vmgm menu {};", dispatcher_menu(pages, i + 1))
+            };
+            let mut menus = menu_pgcs(&ts.menus, Domain::Vtsm, "", layout.tv, &layout.menu_aspect)?;
+            let mut tset = title_pgc(layout, &ts.title, &back)?;
+            menus.validate()?;
+            menus.create_vobs();
+            menus.force_entry(0x80);
+            menus.force_entry(0x08);
+            tset.validate()?;
+            let files = mux::VobFiles { dir: video_ts.clone(), base: format!("VTS_{:02}", i + 1), single: false };
+            if !menus.vg.vobs.is_empty() {
+                mux::find_vobus(work, Some(&files), &mut menus, &mut ts_log)?;
+                mux::mark_chapters(&mut menus, &mut ts_log)?;
+                mux::set_attributes(&mut menus)?;
+            }
+            if let Some(pm) = pm {
+                tset.vg.vobs = pm.set.vg.vobs;
+                tset.vg.vd = pm.set.vg.vd;
+                tset.pgcs[0].colors = pm.set.pgcs[0].colors;
+                for (s, src) in tset.pgcs[0].sources.iter_mut().enumerate() {
+                    src.vob = s;
+                }
+                ts_log.extend(pm.log);
+            } else {
+                tset.create_vobs();
+                mux::find_vobus(work, Some(&files), &mut tset, &mut ts_log)?;
+            }
+            mux::mark_chapters(&mut tset, &mut ts_log)?;
+            mux::set_attributes(&mut tset)?;
+            if menus.vg.vobs.is_empty() {
+                menus.vg.vd = tset.vg.vd;
+            }
+            let ifo_bytes = ifo::write_vts_ifo(&menus, &tset)?;
+            for ext in ["IFO", "BUP"] {
+                std::fs::write(video_ts.join(format!("VTS_{:02}_0.{ext}", i + 1)), &ifo_bytes)?;
+            }
+            let ws = ifo::Workset { menus: &menus, titles: Some(&tset) };
+            if !menus.vg.vobs.is_empty() {
+                mux::fix_vobus(&files, &menus, &|p| ws.context(&menus, Some(p)))?;
+            }
+            mux::fix_vobus(&files, &tset, &|p| ws.context(&tset, Some(p)))?;
+            Ok((ts_log, ifo::scan_ifo(&ifo_bytes)))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut summaries = Vec::with_capacity(ts_results.len());
+    for (ts_log, summary) in ts_results {
+        log.extend(ts_log);
+        summaries.push(summary);
     }
 
     // Video manager: title menu pages, then one command-only dispatcher per title.

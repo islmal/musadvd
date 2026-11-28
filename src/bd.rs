@@ -670,51 +670,66 @@ async fn build_menus(
     cancel.check()?;
     log(Event::Phase(BuildPhase::MenuEncoding));
     log(Event::Step(tf!(opts.ui_lang, "bd_menus_encoding", count = count, motion = motion, intros = intros, jobs = jobs)));
+    let mut menu_hw_cache = std::collections::HashMap::new();
     let mut encode: Vec<Job<()>> = Vec::new();
     for (i, page) in pages.iter().enumerate() {
         if let Some(ig) = &page.igs {
             let sup = work.join(format!("menu_{:02}.sup", i + 1));
             std::fs::write(&sup, crate::igs::build_sup(ig)).at(&sup)?;
         }
+        let hwaccel = if opts.hw_decode && page.moving {
+            crate::tools::common_hwaccel(tools, encoder::custom_menu_video_paths(&page.media), opts.hw_accel, &mut menu_hw_cache).await
+        } else {
+            None
+        };
         let intro = page.intro.as_ref();
-        let args = encoder::bd_custom_menu_args(
+        let (intro_filter, _intro_guard) = match intro {
+            Some(intro) => {
+                let (filter, guard) = crate::dvd::build_intro_filter(intro, None, true, &format!("bd_{i}"))?;
+                (Some(filter), Some(guard))
+            }
+            None => (None, None),
+        };
+        let args = encoder::bd_custom_menu_args_hw_with_intro(
             &frame,
             rate,
             &page.media,
             page.secs,
             page.audio.as_ref(),
             intro.map(|i| i.secs),
+            intro_filter.as_ref(),
+            hwaccel,
             &work.join(format!("menu_{:02}.mkv", i + 1)),
         );
         let (tools, secs) = (tools.clone(), page.secs);
-        match intro {
-            // The intro frames go ffmpeg -> Rust (slot videos) -> ffmpeg over pipes, never to disk.
-            Some(intro) => {
-                // Stream 0 is the page background, the slot videos follow.
-                let streams: Vec<crate::tools::RawStream> = std::iter::once(encoder::intro_background_stream(&frame, rate, &page.media, intro.frames))
-                    .chain(intro.slots.iter().filter_map(|&l| encoder::intro_slot_stream(&frame, rate, &page.media.layers[l], intro.frames)))
-                    .collect();
-                let (sprites, frames, end, size) = (intro.sprites.clone(), intro.frames, intro.end, (fw, fh));
-                let compose = std::sync::Arc::new(move |k: usize, streams: &[&[u8]]| {
-                    let (background, slots) = streams.split_first().expect("background stream");
-                    crate::menu_anim::composite_frame(size.0, size.1, background, &sprites, slots, crate::menu_anim::frame_time(k, frames, end))
-                });
-                encode.push(job(move |_| async move {
-                    tools.ffmpeg_piped(&args, &streams, frames, secs, compose, |_| {}).await?;
-                    Ok(())
-                }));
-            }
-            None => encode.push(job(move |_| async move {
-                tools.ffmpeg(&args, secs, |_| {}).await?;
-                Ok(())
-            })),
-        }
+        encode.push(job(move |progress| async move {
+            let _guard = _intro_guard;
+            tools.ffmpeg(&args, secs, |p| progress.report(p)).await?;
+            Ok(())
+        }));
     }
     // Every moving menu decodes several 1080p clips at once (~1 GB each): template menus have many pages.
     let menu_jobs = if motion > 0 { jobs.min(MOTION_MENU_MAX_JOBS) } else { jobs };
+    let mut page_fracs = vec![0.0f64; count];
+    let mut page_done = 0usize;
     run_limited(menu_jobs.min(count).max(1), encode, cancel, |e| {
-        if let JobEvent::Finished { finished, total, .. } = e {
-            log(Event::Progress { label: tf!(opts.ui_lang, "bd_menu_progress", done = finished, total = total), fraction: finished as f64 / total as f64 });
+        match e {
+            JobEvent::Progress { index, fraction, .. } => {
+                page_fracs[index] = fraction.clamp(0.0, 1.0);
+                let total = page_fracs.len().max(1);
+                log(Event::Progress {
+                    label: tf!(opts.ui_lang, "bd_menu_progress", done = page_done, total = total),
+                    fraction: page_fracs.iter().sum::<f64>() / total as f64,
+                });
+            }
+            JobEvent::Finished { index, finished, total } => {
+                page_done = finished;
+                page_fracs[index] = 1.0;
+                log(Event::Progress {
+                    label: tf!(opts.ui_lang, "bd_menu_progress", done = finished, total = total),
+                    fraction: page_fracs.iter().sum::<f64>() / total.max(1) as f64,
+                });
+            }
         }
     })
     .await?;

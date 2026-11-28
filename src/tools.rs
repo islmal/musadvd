@@ -564,6 +564,90 @@ impl Toolchain {
         Ok(logs)
     }
 
+    /// Like [`Toolchain::ffmpeg_spumux_pipeline`], streaming the final MPEG program stream into
+    /// `sink` instead of creating `dir/output`.
+    pub async fn ffmpeg_spumux_pipeline_to_sink(
+        &self,
+        args: &[OsString],
+        dir: &Path,
+        stages: &[(String, u32)],
+        sink: Box<dyn std::io::Write + Send>,
+        duration_secs: f64,
+        mut progress: impl FnMut(FfmpegProgress),
+    ) -> Result<Vec<String>, ToolError> {
+        let io = |tool: &str| {
+            let tool = tool.to_string();
+            move |error| ToolError::Io { tool: tool.clone(), error }
+        };
+        let mut ffmpeg = self.ffmpeg_command(args);
+        ffmpeg.stdout(Stdio::piped());
+        let mut ff_child = ffmpeg.spawn().map_err(io("ffmpeg"))?;
+        let mut upstream = ff_child.stdout.take().map(owned_file).transpose().map_err(io("ffmpeg"))?;
+        let mut spumux = Vec::new();
+        let copy_task = if stages.is_empty() {
+            let mut input = upstream.take().ok_or_else(|| missing_pipe("ffmpeg", "stdout"))?;
+            Some(tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                let mut sink = sink;
+                std::io::copy(&mut input, &mut sink)?;
+                sink.flush()
+            }))
+        } else {
+            let mut final_sink = Some(sink);
+            for (n, (xml, stream)) in stages.iter().enumerate() {
+                let last = n + 1 == stages.len();
+                let input = upstream.take().ok_or_else(|| missing_pipe("ffmpeg", "stdout"))?;
+                let tool = format!("spumux ({xml})");
+                let fail = |log: String| ToolError::Failed { tool: tool.clone(), status: String::new(), log };
+                let text = std::fs::read_to_string(dir.join(xml)).map_err(|e| fail(e.to_string()))?;
+                if !crate::spumux::handles_xml(&text) {
+                    return Err(fail("unsupported subtitle XML".into()));
+                }
+                let defs = crate::spumux::parse_xml(&text, dir).map_err(|e| fail(e.to_string()))?;
+                let stage_sink: Box<dyn std::io::Write + Send> = if last {
+                    final_sink.take().ok_or_else(|| missing_pipe("spumux", "sink"))?
+                } else {
+                    let (reader, writer) = std::io::pipe().map_err(io("spumux"))?;
+                    upstream = Some(owned_file(reader).map_err(io("spumux"))?);
+                    Box::new(writer)
+                };
+                let id = *stream as u8;
+                spumux.push((tool, tokio::task::spawn_blocking(move || crate::spumux::mux(input, stage_sink, defs, id))));
+            }
+            None
+        };
+        let stderr = ff_child.stderr.take().ok_or_else(|| missing_pipe("ffmpeg", "stderr"))?;
+        let ff_log = drive_ffmpeg_stderr(stderr, duration_secs, &mut progress).await;
+        let ff_status = ff_child.wait().await.map_err(io("ffmpeg"))?;
+        if let Some(task) = copy_task {
+            match task.await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => return Err(ToolError::Io { tool: "dvd_mux sink".into(), error }),
+                Err(e) => return Err(ToolError::Failed { tool: "dvd_mux sink".into(), status: String::new(), log: e.to_string() }),
+            }
+        }
+        let mut logs = Vec::new();
+        let mut spumux_error = None;
+        for (tool, task) in spumux {
+            let (ok, log) = match task.await {
+                Ok(Ok(s)) => (true, format!("INFO: {} subtitles added, {} subtitles skipped, offset: {:.2}\n", s.added, s.skipped, s.offset as f64 / 90000.0)),
+                Ok(Err(e)) => (false, e.to_string()),
+                Err(e) => (false, e.to_string()),
+            };
+            if !ok && spumux_error.is_none() {
+                spumux_error = Some(ToolError::Failed { tool, status: String::new(), log: tail(&log, 30) });
+            }
+            logs.push(log);
+        }
+        if let Some(e) = spumux_error {
+            return Err(e);
+        }
+        if !ff_status.success() {
+            return Err(ToolError::Failed { tool: "ffmpeg".into(), status: ff_status.to_string(), log: tail(&ff_log, 30) });
+        }
+        progress(FfmpegProgress { fraction: 1.0, ..Default::default() });
+        Ok(logs)
+    }
+
     /// ffmpeg writing to its stdout (`args` must end with `pipe:1`), consumed by `sink` on a
     /// blocking thread (e.g. the native BDAV muxer); returns what `sink` returns.
     pub async fn ffmpeg_sink<T: Send + 'static>(
@@ -696,6 +780,20 @@ impl Toolchain {
         }
         self.detect_hw_accel().await
     }
+
+    /// Whether GPU-side scaling (`scale_cuda` / `scale_qsv`) works for `input` with decoder `hw`.
+    pub async fn probe_gpu_scale(&self, input: &Path, hw: &str) -> bool {
+        let Some(args) = probe_gpu_scale_args(input, hw) else {
+            return false;
+        };
+        let mut cmd = self.command(&self.ffmpeg);
+        cmd.args(args).stdout(Stdio::null()).stderr(Stdio::piped());
+        let Ok(Ok(out)) = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output()).await else {
+            return false;
+        };
+        let raw_log = String::from_utf8_lossy(&out.stderr);
+        out.status.success() && !hwaccel_log_failed(&raw_log)
+    }
 }
 
 /// A pipe end as a blocking `File` (child stdout or `io::pipe` reader).
@@ -729,20 +827,98 @@ impl IntoOwnedFile for std::io::PipeReader {
 /// with `h264_amf` (e.g. multi-GPU systems where adapter 0 is non-AMD).
 const D3D11VA_ADAPTERS: &[&str] = &["d3d11va:0", "d3d11va:1", "d3d11va:2", "d3d11va:3"];
 
-/// ffmpeg input flags for a hardware decoder token (`"cuda"`, `"d3d11va"`, or `"d3d11va:1"`).
-pub fn hwaccel_input_args(hw: &str) -> Vec<std::ffi::OsString> {
+/// Global ffmpeg flags for a hardware decoder token when it names a specific device (e.g.
+/// `"d3d11va:1"` → `-init_hw_device d3d11va=hw:1`), emitted once before all inputs.
+pub fn hwaccel_global_args(hw: &str) -> Vec<std::ffi::OsString> {
     if let Some((backend, dev)) = hw.split_once(':') {
-        vec![
-            "-init_hw_device".into(),
-            format!("{backend}=hw:{dev}").into(),
-            "-hwaccel".into(),
-            backend.into(),
-            "-hwaccel_device".into(),
-            "hw".into(),
-        ]
+        vec!["-init_hw_device".into(), format!("{backend}=hw:{dev}").into()]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Per-input ffmpeg flags for a hardware decoder token (`"cuda"`, `"d3d11va"`, or `"d3d11va:1"`).
+pub fn hwaccel_per_input_args(hw: &str) -> Vec<std::ffi::OsString> {
+    if let Some((backend, _)) = hw.split_once(':') {
+        vec!["-hwaccel".into(), backend.into(), "-hwaccel_device".into(), "hw".into()]
     } else {
         vec!["-hwaccel".into(), hw.into()]
     }
+}
+
+/// ffmpeg input flags for a hardware decoder token (`"cuda"`, `"d3d11va"`, or `"d3d11va:1"`).
+pub fn hwaccel_input_args(hw: &str) -> Vec<std::ffi::OsString> {
+    let mut args = hwaccel_global_args(hw);
+    args.extend(hwaccel_per_input_args(hw));
+    args
+}
+
+/// GPU scaling backend (`"cuda"` or `"qsv"`) when `hw` supports GPU-side scaling via
+/// `-hwaccel_output_format` + `scale_cuda` / `scale_qsv`.
+pub fn gpu_scale_backend(hw: &str) -> Option<&'static str> {
+    let backend = hw.split_once(':').map_or(hw, |(b, _)| b);
+    match backend {
+        "cuda" => Some("cuda"),
+        "qsv" => Some("qsv"),
+        _ => None,
+    }
+}
+
+/// ffmpeg arguments to probe whether GPU-side scaling + `hwdownload,format=nv12` works for `input`.
+pub fn probe_gpu_scale_args(input: &Path, hw: &str) -> Option<Vec<std::ffi::OsString>> {
+    let backend = gpu_scale_backend(hw)?;
+    let filter = match backend {
+        "cuda" => "scale_cuda=w=320:h=240:format=nv12,hwdownload,format=nv12",
+        "qsv" => "scale_qsv=w=320:h=240:format=nv12,hwdownload,format=nv12",
+        _ => return None,
+    };
+    let mut args: Vec<std::ffi::OsString> =
+        ["-hide_banner", "-nostdin", "-loglevel", "warning"].into_iter().map(Into::into).collect();
+    args.extend(hwaccel_input_args(hw));
+    args.extend([
+        "-hwaccel_output_format".into(),
+        backend.into(),
+        "-t".into(),
+        "2".into(),
+        "-i".into(),
+        input.as_os_str().to_os_string(),
+        "-map".into(),
+        "0:v:0".into(),
+        "-frames:v".into(),
+        "5".into(),
+        "-vf".into(),
+        filter.into(),
+        "-f".into(),
+        "null".into(),
+        "-".into(),
+    ]);
+    Some(args)
+}
+
+/// Probes hardware decoding once per unique video path and returns the shared token if every path
+/// in `paths` supports the same decoder (`None` when disabled, empty, or mixed/unsupported).
+pub async fn common_hwaccel<'a>(
+    tools: &Toolchain,
+    paths: impl IntoIterator<Item = &'a Path>,
+    mode: HwAccelMode,
+    cache: &mut std::collections::HashMap<std::path::PathBuf, Option<&'static str>>,
+) -> Option<&'static str> {
+    let mut common: Option<Option<&'static str>> = None;
+    for path in paths {
+        let hw = if let Some(&cached) = cache.get(path) {
+            cached
+        } else {
+            let probed = tools.probe_hwaccel(path, mode).await;
+            cache.insert(path.to_path_buf(), probed);
+            probed
+        };
+        match common {
+            None => common = Some(hw),
+            Some(prev) if prev == hw => {}
+            Some(_) => return None,
+        }
+    }
+    common.flatten()
 }
 
 /// True when a hwaccel probe log reports a failure. Demuxer lines (`[in#0 …]`, e.g. "UDTA
@@ -1013,5 +1189,56 @@ mod tests {
     fn tail_lines() {
         assert_eq!(tail("a\nb\nc", 2), "b\nc");
         assert_eq!(tail("a", 5), "a");
+    }
+
+    #[test]
+    fn gpu_scale_args_and_probe() {
+        assert_eq!(gpu_scale_backend("cuda"), Some("cuda"));
+        assert_eq!(gpu_scale_backend("qsv"), Some("qsv"));
+        assert_eq!(gpu_scale_backend("d3d11va"), None);
+        assert_eq!(gpu_scale_backend("vaapi"), None);
+
+        let s = |v: Vec<std::ffi::OsString>| v.into_iter().map(|x| x.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
+        let cuda = s(probe_gpu_scale_args(Path::new("in.mkv"), "cuda").unwrap());
+        assert!(cuda.contains("-hwaccel cuda -hwaccel_output_format cuda") && cuda.contains("scale_cuda=w=320:h=240:format=nv12,hwdownload,format=nv12"), "{cuda}");
+        let qsv = s(probe_gpu_scale_args(Path::new("in.mkv"), "qsv").unwrap());
+        assert!(qsv.contains("-hwaccel qsv -hwaccel_output_format qsv") && qsv.contains("scale_qsv=w=320:h=240:format=nv12,hwdownload,format=nv12"), "{qsv}");
+        assert!(probe_gpu_scale_args(Path::new("in.mkv"), "d3d11va").is_none());
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = std::env::temp_dir().join(format!("cx_gpuscale_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("in.mp4");
+        std::fs::write(&input, b"").unwrap();
+
+        #[cfg(windows)]
+        let fake_ffmpeg = {
+            let p = dir.join("fake_ffmpeg.cmd");
+            std::fs::write(
+                &p,
+                "@echo off\r\necho %* | findstr /C:\"scale_cuda\" >nul\r\nif not errorlevel 1 exit /b 0\r\n>&2 echo Impossible to convert between the formats supported by the filter\r\nexit /b 1\r\n",
+            )
+            .unwrap();
+            p
+        };
+        #[cfg(not(windows))]
+        let fake_ffmpeg = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = dir.join("fake_ffmpeg.sh");
+            std::fs::write(
+                &p,
+                "#!/bin/sh\ncase \"$*\" in *scale_cuda*) exit 0 ;; *) echo 'Impossible to convert between the formats' >&2; exit 1 ;; esac\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+
+        let tools = Toolchain { ffmpeg: fake_ffmpeg.clone(), ffprobe: fake_ffmpeg, priority: ProcessPriority::Normal, notes: Vec::new() };
+        assert!(rt.block_on(tools.probe_gpu_scale(&input, "cuda")));
+        assert!(!rt.block_on(tools.probe_gpu_scale(&input, "qsv")));
+        assert!(!rt.block_on(tools.probe_gpu_scale(&input, "d3d11va")));
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
