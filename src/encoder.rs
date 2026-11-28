@@ -3051,9 +3051,21 @@ fn custom_menu_graph(
         }
         cur = format!("m{i}");
     }
-    // The intro covers everything below it until its last frame, then the page underneath shows.
+    // Next input: the menu sound or silence (must precede intro PNG inputs in `a` so `audio_input` matches).
     let audio_input = media.layers.len() + 1;
     let mut next_input = audio_input + 1;
+    let mut af: Vec<String> = Vec::new();
+    match audio {
+        Some(src) => {
+            clip_input_args(&mut a, &d, src);
+            menu_sound_filters(&mut af, audio_input, &d, duration_secs, effective_intro_secs);
+        }
+        None => {
+            a.extend(["-f", "lavfi", "-t", &d, "-i", "anullsrc=r=48000:cl=stereo"].map(OsString::from));
+            af.push(format!("[{audio_input}:a]asetpts=N/SR/TB[aout]"));
+        }
+    }
+    // The intro covers everything below it until its last frame, then the page underneath shows.
     if let Some(inf) = intro {
         let intro_out = append_intro_graph(inf, fw, fh, rate, fps_f64, "l", &mut a, &mut f, &mut next_input, "bg");
         f.push(format!("[{cur}][{intro_out}]overlay=0:0:format=yuv420:eof_action=pass[mi]"));
@@ -3064,18 +3076,7 @@ fn custom_menu_graph(
         cur = "mi".to_string();
     }
     f.push(format!("[{cur}]format=yuv420p,setdar={dar}[vout]"));
-
-    // Next input: the menu sound or silence.
-    match audio {
-        Some(src) => {
-            clip_input_args(&mut a, &d, src);
-            menu_sound_filters(&mut f, audio_input, &d, duration_secs, effective_intro_secs);
-        }
-        None => {
-            a.extend(["-f", "lavfi", "-t", &d, "-i", "anullsrc=r=48000:cl=stereo"].map(OsString::from));
-            f.push(format!("[{audio_input}:a]asetpts=N/SR/TB[aout]"));
-        }
-    }
+    f.extend(af);
 
     // Last input: the intro frames (the caller writes them as `-f rawvideo` to stdin).
     if intro.is_none() && intro_secs.is_some() {
