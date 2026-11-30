@@ -1075,6 +1075,19 @@ fn tail(s: &str, lines: usize) -> String {
 mod tests {
     use super::*;
 
+    /// Waits until the just-written test script `p` can be executed. On Linux a process another
+    /// test forks at that moment briefly holds the script's write handle, and exec then fails with
+    /// ETXTBSY ("Text file busy") — the probe reads that as "tool unavailable" (flaky CI).
+    #[cfg(not(windows))]
+    fn settle_script(p: &Path) {
+        for _ in 0..200 {
+            match blocking_tool_command(p).output() {
+                Err(e) if e.raw_os_error() == Some(26) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                _ => return,
+            }
+        }
+    }
+
     #[test]
     #[cfg(windows)]
     fn stray_quote_in_path() {
@@ -1223,6 +1236,7 @@ mod tests {
             )
             .unwrap();
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            settle_script(&p);
             p
         };
 
@@ -1274,6 +1288,7 @@ mod tests {
             )
             .unwrap();
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            settle_script(&p);
             p
         };
 
@@ -1332,6 +1347,7 @@ mod tests {
             )
             .unwrap();
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            settle_script(&p);
             p
         };
 
