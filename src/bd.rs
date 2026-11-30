@@ -661,7 +661,16 @@ async fn build_menus(
     let after: Vec<crate::author::AfterPlayback> = groups.iter().map(|g| opts.selections.get(g.end - 1).map(|s| s.after_playback).unwrap_or_default()).collect();
     let nav = bd_menu::plan_with_after(layout, &layout_titles, &traits, opts.playback, &members, &after);
     let secs = opts.motion_duration.unwrap_or(crate::layout::DEFAULT_MENU_SECS);
-    let pages = bd_menu::render_pages(layout, &layout_titles, frame, rate, &nav, work, secs).map_err(template)?;
+    let mut pages = bd_menu::render_pages(layout, &layout_titles, frame, rate, &nav, work, secs).map_err(template)?;
+    if !opts.motion_menu {
+        for page in &mut pages {
+            page.moving = false;
+            page.still = true;
+            page.secs = 0.05;
+            page.audio = None;
+            page.intro = None;
+        }
+    }
     let warnings: Vec<String> = pages.iter().flat_map(|p| p.warnings.clone()).collect();
     let count = pages.len();
     let motion = pages.iter().filter(|p| p.moving).count();
@@ -677,7 +686,7 @@ async fn build_menus(
             let sup = work.join(format!("menu_{:02}.sup", i + 1));
             std::fs::write(&sup, crate::igs::build_sup(ig)).at(&sup)?;
         }
-        let hwaccel = if opts.hw_decode && page.moving {
+        let hwaccel = if opts.hw_decode && (page.moving || !encoder::custom_menu_video_paths(&page.media).is_empty()) {
             crate::tools::common_hwaccel(tools, encoder::custom_menu_video_paths(&page.media), opts.hw_accel, &mut menu_hw_cache).await
         } else {
             None
@@ -709,7 +718,8 @@ async fn build_menus(
         }));
     }
     // Every moving menu decodes several 1080p clips at once (~1 GB each): template menus have many pages.
-    let menu_jobs = if motion > 0 { jobs.min(MOTION_MENU_MAX_JOBS) } else { jobs };
+    let has_video = motion > 0 || pages.iter().any(|p| !encoder::custom_menu_video_paths(&p.media).is_empty());
+    let menu_jobs = if has_video { jobs.min(MOTION_MENU_MAX_JOBS) } else { jobs };
     let mut page_fracs = vec![0.0f64; count];
     let mut page_done = 0usize;
     run_limited(menu_jobs.min(count).max(1), encode, cancel, |e| {

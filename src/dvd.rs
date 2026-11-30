@@ -1149,17 +1149,34 @@ type JobMsg = (usize, f64, Option<(f64, f64)>);
 pub(crate) struct JobProgress {
     index: usize,
     tx: mpsc::UnboundedSender<JobMsg>,
+    offset: f64,
+    scale: f64,
+    frames_offset: f64,
 }
 
 impl JobProgress {
+    pub(crate) fn slice(&self, offset: f64, scale: f64, frames_offset: f64) -> Self {
+        Self {
+            index: self.index,
+            tx: self.tx.clone(),
+            offset: self.offset + offset * self.scale,
+            scale: self.scale * scale,
+            frames_offset: self.frames_offset + frames_offset,
+        }
+    }
+
     pub(crate) fn report(&self, fraction: f64) {
         // The receiver only disappears when the whole build is aborted.
-        let _ = self.tx.send((self.index, fraction, None));
+        let _ = self.tx.send((self.index, self.offset + fraction.clamp(0.0, 1.0) * self.scale, None));
     }
 
     /// Progress with encoder telemetry for the remaining-time estimate.
     pub(crate) fn report_frames(&self, fraction: f64, frames_done: f64, fps: f64) {
-        let _ = self.tx.send((self.index, fraction, Some((frames_done, fps))));
+        let _ = self.tx.send((
+            self.index,
+            self.offset + fraction.clamp(0.0, 1.0) * self.scale,
+            Some((self.frames_offset + frames_done, fps)),
+        ));
     }
 }
 
@@ -1197,7 +1214,7 @@ pub(crate) async fn run_limited<T: Send + 'static>(
     let mut set = JoinSet::new();
     for (index, job) in jobs.into_iter().enumerate() {
         let semaphore = semaphore.clone();
-        let progress = JobProgress { index, tx: tx.clone() };
+        let progress = JobProgress { index, tx: tx.clone(), offset: 0.0, scale: 1.0, frames_offset: 0.0 };
         set.spawn(async move {
             let _permit = semaphore.acquire_owned().await.expect("semaphore is never closed");
             (index, job(progress).await)
@@ -1719,8 +1736,24 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
             })
             .collect();
         let secs = opts.motion_duration.unwrap_or(crate::layout::DEFAULT_MENU_SECS);
-        let custom = crate::layout::build_custom_menus(layout, &layout_titles, tv, &work, secs)
+        let mut custom = crate::layout::build_custom_menus(layout, &layout_titles, tv, &work, secs)
             .map_err(|e| BuildError::Template(e.to_string()))?;
+        if !opts.motion_menu {
+            for (spec, files) in &mut custom.pages {
+                spec.motion = false;
+                files.motion_secs = None;
+                files.audio = None;
+                files.intro = None;
+            }
+            for m in &mut custom.vmgm_menus {
+                m.motion = false;
+            }
+            for ts in &mut custom.titleset_menus {
+                for m in ts {
+                    m.motion = false;
+                }
+            }
+        }
         for w in &custom.warnings {
             warn(log, w.clone());
         }
@@ -2063,8 +2096,12 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
     let all_pages = &stage.pages;
     let menu_pages = all_pages.len();
     let motion_pages = all_pages.iter().filter(|(_, f)| f.is_motion()).count();
+    let has_video_menus = motion_pages > 0
+        || all_pages
+            .iter()
+            .any(|(_, f)| f.custom.as_ref().is_some_and(|m| !encoder::custom_menu_video_paths(m).is_empty()));
     const MOTION_MENU_MAX_JOBS: usize = 2;
-    let menu_jobs = if motion_pages > 0 { heavy_jobs.min(MOTION_MENU_MAX_JOBS) } else { cpu_jobs };
+    let menu_jobs = if has_video_menus { heavy_jobs.min(MOTION_MENU_MAX_JOBS) } else { cpu_jobs };
     log(Event::Step(if motion_pages > 0 {
         tf!(opts.ui_lang, "menu_pages_motion", pages = menu_pages, motion = motion_pages, jobs = menu_jobs)
     } else {
@@ -2076,7 +2113,7 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
     let mut menu_hw_cache = std::collections::HashMap::new();
     let mut page_hwaccels = Vec::with_capacity(all_pages.len());
     for (_, files) in all_pages {
-        let hw = if opts.hw_decode && files.is_motion() {
+        let hw = if opts.hw_decode && (files.is_motion() || files.custom.is_some()) {
             if let Some(media) = files.custom.as_ref() {
                 crate::tools::common_hwaccel(&tools, encoder::custom_menu_video_paths(media), opts.hw_accel, &mut menu_hw_cache).await
             } else {
@@ -2112,7 +2149,7 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
                         tv,
                         &files.frame,
                         files.custom.as_ref().expect("checked"),
-                        files.motion_secs.unwrap_or(1.0),
+                        files.motion_secs.unwrap_or(0.05),
                         audio.as_ref(),
                         files.intro.as_ref().map(|i| i.secs),
                         intro_filter.as_ref(),
@@ -2135,7 +2172,7 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
                     ),
                     None => encoder::menu_still_args(tv, &files.background, &work.join(&raw)),
                 };
-                let secs = files.motion_secs.unwrap_or(1.0);
+                let secs = files.motion_secs.unwrap_or(0.05);
                 tools.ffmpeg(&args, secs, |p| progress.report(p)).await?;
                 drop(_intro_guard);
                 let xml = files.spumux_xml.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
@@ -2269,6 +2306,7 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
     let video_ts_work = dvd_dest.join("VIDEO_TS");
     std::fs::create_dir_all(&video_ts_work).at(&video_ts_work)?;
     std::fs::create_dir_all(dvd_dest.join("AUDIO_TS")).at(&dvd_dest)?;
+    let done_titles_atomic = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     type TitlesetEncodeOutput = (Vec<(TitleReport, Option<&'static str>)>, crate::dvd_mux::PreMuxedTitleset);
     let jobs: Vec<Job<TitlesetEncodeOutput>> = groups
         .iter()
@@ -2278,6 +2316,7 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
             let (tools, work, video_ts_work) = (tools.clone(), work.clone(), video_ts_work.clone());
             let (two_pass, fast, hw_decode) = (opts.two_pass, opts.fast_encode, opts.hw_decode.then_some(opts.hw_accel));
             let plan_video_kbps = plan.video_kbps;
+            let done_counter = done_titles_atomic.clone();
             job(move |progress| async move {
                 let vob_names: Vec<String> = members.iter().map(|m| format!("{}.mpg", m.stem)).collect();
                 let files = crate::dvd_mux::VobFiles {
@@ -2288,11 +2327,16 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
                 let pal = tv == TvStandard::Pal;
                 let wide = members[0].aspect == Aspect::Wide;
                 let session = Arc::new(std::sync::Mutex::new(Some(crate::dvd_mux::StreamVobSession::new(files, &vob_names, pal, wide))));
+                let group_secs: f64 = members.iter().map(|m| m.info.duration_secs.max(1.0)).sum::<f64>().max(1.0);
+                let mut done_secs = 0.0f64;
+                let mut done_frames = 0.0f64;
                 let mut results = Vec::with_capacity(members.len());
                 for (vnum, t) in members.iter().enumerate() {
                     let video_kbps = t.copy_kbps.unwrap_or_else(|| plan_video_kbps.min(DVD_MAX_TOTAL_KBPS.saturating_sub(t.audio_kbps())));
                     let sink = crate::dvd_mux::OwnedStreamVobSink::new(session.clone(), vnum)
                         .map_err(|e| AuthorError::Native(e.to_string()))?;
+                    let m_secs = t.info.duration_secs.max(1.0);
+                    let member_progress = progress.slice(done_secs / group_secs, m_secs / group_secs, done_frames);
                     let res = encode_title(EncodeTitleParams {
                         tools: &tools,
                         title: t,
@@ -2303,10 +2347,15 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
                         hw_decode,
                         tv,
                         resolution,
-                        progress: JobProgress { index: progress.index, tx: progress.tx.clone() },
+                        progress: member_progress.clone(),
                         sink: Some(Box::new(sink)),
                     })
                     .await?;
+                    done_secs += m_secs;
+                    let passes = if two_pass && t.copy_kbps.is_none() { 2.0 } else { 1.0 };
+                    done_frames += t.info.duration_secs * output_fps(tv) * passes;
+                    done_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    member_progress.report(1.0);
                     results.push(res);
                 }
                 let premuxed = session
@@ -2326,9 +2375,7 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
         .iter()
         .map(|g| titles[g.clone()].iter().map(|t| t.info.duration_secs.max(1.0)).sum::<f64>() / total_secs.max(1.0))
         .collect();
-    let member_counts: Vec<usize> = groups.iter().map(|g| g.len()).collect();
     let mut fractions = vec![0.0f64; ts_count];
-    let mut finished_titles = 0usize;
     let mut last_emit = std::time::Instant::now();
     let mut last_overall = -1.0f64;
     let labels: Vec<String> = groups.iter().map(|g| titles[g.start].label.clone()).collect();
@@ -2346,6 +2393,7 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
     let mut last_eta = std::time::Instant::now() - std::time::Duration::from_secs(10);
     let encode_start = std::time::Instant::now();
     log(Event::Eta(Eta::localized(opts.ui_lang, JobPhase::Encoding, Some(tf!(opts.ui_lang, "eta_video_n", n = 1, count = count)), None, burn_estimate)));
+    let mut last_reported_titles = 0usize;
     let ts_outputs = run_limited(encode_jobs, jobs, cancel, |e| {
         let finished_now = match e {
             JobEvent::Progress { index, fraction, telemetry } => {
@@ -2357,11 +2405,15 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
             }
             JobEvent::Finished { index, .. } => {
                 fractions[index] = 1.0;
-                finished_titles += member_counts[index];
                 frame_eta.finish(index);
                 Some(index)
             }
         };
+        let finished_titles = done_titles_atomic.load(std::sync::atomic::Ordering::Relaxed);
+        if finished_titles > last_reported_titles {
+            last_reported_titles = finished_titles;
+            log(Event::Phase(BuildPhase::Encoding { index: finished_titles, count }));
+        }
         if finished_now.is_some() || last_eta.elapsed().as_millis() >= 1000 {
             last_eta = std::time::Instant::now();
             let detail = tf!(opts.ui_lang, "eta_video_n", n = (finished_titles + 1).min(count), count = count);
@@ -2370,7 +2422,6 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
         }
         let overall: f64 = fractions.iter().zip(&weights).map(|(f, w)| f * w).sum();
         if let Some(index) = finished_now {
-            log(Event::Phase(BuildPhase::Encoding { index: finished_titles, count }));
             log(Event::Step(tf!(opts.ui_lang, "title_finished", done = finished_titles, count = count, title = labels[index])));
         }
         if finished_now.is_some() || (overall - last_overall >= 0.002 && last_emit.elapsed().as_millis() >= 150) {

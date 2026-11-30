@@ -2857,9 +2857,13 @@ fn single_still_input(a: &mut Vec<OsString>, rate: &str, png: &Path) {
     a.push(png.as_os_str().to_owned());
 }
 
-/// Looping clip input starting at the clip's own start.
-fn clip_input_args(a: &mut Vec<OsString>, d: &str, clip: &ClipSource) {
-    a.extend(["-stream_loop", "-1", "-ss", &format!("{:.3}", clip.start_secs), "-t", d, "-i"].map(OsString::from));
+/// Looping clip input starting at the clip's own start (or a single seek for still menus).
+fn clip_input_args(a: &mut Vec<OsString>, d: &str, still: bool, clip: &ClipSource) {
+    if still {
+        a.extend(["-ss", &format!("{:.3}", clip.start_secs), "-i"].map(OsString::from));
+    } else {
+        a.extend(["-stream_loop", "-1", "-ss", &format!("{:.3}", clip.start_secs), "-t", d, "-i"].map(OsString::from));
+    }
     a.push(clip.path.as_os_str().to_owned());
 }
 
@@ -2905,7 +2909,8 @@ fn background_chain(
             if let Some(hw) = hwaccel {
                 a.extend(crate::tools::hwaccel_per_input_args(hw));
             }
-            clip_input_args(a, d, clip);
+            let still = d == "0.050";
+            clip_input_args(a, d, still, clip);
             // Blur at half resolution and bilinear-upscale (4x fewer pixels for gblur, visually identical).
             let video_chain = if *b > 0.0 {
                 let (hw, hh) = ((fw / 2) & !1, (fh / 2) & !1);
@@ -2917,9 +2922,13 @@ fn background_chain(
             } else {
                 fit_menu_filter(Fit::Cover, fw, fh, frame.pixel_aspect, false, "black")
             };
-            f.push(format!(
-                "[0:v]fps={rate},{video_chain}{pre_rgba},format=rgba{post_rgba},setsar=1,trim=duration={d},setpts=PTS-STARTPTS[{bg_label}]"
-            ));
+            let tail = if still {
+                format!("trim=end_frame=1,setpts=PTS-STARTPTS[{bg_label}]")
+            } else {
+                format!("trim=duration={d},setpts=PTS-STARTPTS[{bg_label}]")
+            };
+            let head = if still { format!("[0:v]{video_chain}") } else { format!("[0:v]fps={rate},{video_chain}") };
+            f.push(format!("{head}{pre_rgba},format=rgba{post_rgba},setsar=1,{tail}"));
         }
     }
     if media.overlay == BackgroundOverlay::BottomDark {
@@ -3028,14 +3037,27 @@ fn custom_menu_graph(
                 if let Some(hw) = hwaccel {
                     a.extend(crate::tools::hwaccel_per_input_args(hw));
                 }
-                clip_input_args(&mut a, &d, clip);
-                let mut chain = format!("[{input}:v]{}", video_layer_filters(frame, rate, *width, *height, *rotation, *fit));
+                let still = d == "0.050";
+                clip_input_args(&mut a, &d, still, clip);
+                let mut chain = if still {
+                    let (bw, bh) = if *rotation % 180 == 90 { (*height, *width) } else { (*width, *height) };
+                    let mut c = format!("[{input}:v]{}", fit_menu_filter(*fit, bw, bh, frame.pixel_aspect, *rotation % 180 == 90, "black"));
+                    if let Some(r) = rotate_filter(*rotation) {
+                        c.push(',');
+                        c.push_str(r);
+                    }
+                    c.push_str(",setsar=1,format=rgba");
+                    c
+                } else {
+                    format!("[{input}:v]{}", video_layer_filters(frame, rate, *width, *height, *rotation, *fit))
+                };
                 if *opacity < 1.0 {
                     chain.push_str(&format!(",colorchannelmixer=aa={:.3}", opacity.clamp(0.0, 1.0)));
                 }
+                let trim = if still { "trim=end_frame=1".to_string() } else { format!("trim=duration={d}") };
                 if extra > 0 {
                     let raw = format!("l{i}_raw");
-                    chain.push_str(&format!(",trim=duration={d},setpts=PTS-STARTPTS[{raw}]"));
+                    chain.push_str(&format!(",{trim},setpts=PTS-STARTPTS[{raw}]"));
                     f.push(chain);
                     let mut outs = format!("[l{i}]");
                     for n in 0..extra {
@@ -3043,7 +3065,7 @@ fn custom_menu_graph(
                     }
                     f.push(format!("[{raw}]split={}{outs}", 1 + extra));
                 } else {
-                    chain.push_str(&format!(",trim=duration={d},setpts=PTS-STARTPTS[l{i}]"));
+                    chain.push_str(&format!(",{trim},setpts=PTS-STARTPTS[l{i}]"));
                     f.push(chain);
                 }
                 f.push(format!("[{cur}][l{i}]overlay=x={x}:y={y}:format=yuv420:eof_action=repeat[m{i}]"));
@@ -3057,7 +3079,7 @@ fn custom_menu_graph(
     let mut af: Vec<String> = Vec::new();
     match audio {
         Some(src) => {
-            clip_input_args(&mut a, &d, src);
+            clip_input_args(&mut a, &d, false, src);
             menu_sound_filters(&mut af, audio_input, &d, duration_secs, effective_intro_secs);
         }
         None => {

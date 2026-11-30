@@ -124,6 +124,7 @@ fn custom_layout_builds_a_dvd() {
         custom_layout: Some(layout),
         chapters: dvd::ChapterSettings { interval_secs: 2.0, ..Default::default() },
         keep_work: true,
+        motion_menu: true,
         ..BuildOptions::default()
     };
     let report = rt.block_on(dvd::build_dvd(&opts, &mut |_| {})).unwrap_or_else(|e| panic!("build failed: {e}"));
@@ -278,6 +279,7 @@ fn settings_menu_chapter_thumbnails_and_shading() {
         output: dir.join("out"),
         custom_layout: Some(CustomLayout::from_json(json).unwrap()),
         keep_work: true,
+        motion_menu: true,
         ..BuildOptions::default()
     };
     let report = rt.block_on(dvd::build_dvd(&opts, &mut |_| {})).unwrap_or_else(|e| panic!("build failed: {e}"));
