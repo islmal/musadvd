@@ -177,27 +177,34 @@ fn merged_inputs_share_one_titleset() {
         ]);
         path
     };
-    let opts = BuildOptions {
-        inputs: vec![clip("a.mkv", "640x360", 3), clip("b.mkv", "640x480", 3)],
-        disc: DiscType::Dvd5,
-        template: PathBuf::from(TEMPLATE),
-        output: dir.join("out"),
-        chapters: dvd::ChapterSettings { interval_secs: 300.0, ..Default::default() },
-        selections: vec![StreamSelection::default(), StreamSelection { merge_with_previous: true, ..Default::default() }],
-        ..Default::default()
-    };
-    let report = rt.block_on(dvd::build_dvd(&opts, &mut |_| {})).unwrap_or_else(|e| panic!("build failed: {e}"));
-    let vts = &report.video_ts;
-    assert!(vts.join("VTS_01_1.VOB").is_file());
-    let extra: Vec<_> = std::fs::read_dir(vts).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("VTS_02_")).collect();
-    assert!(extra.is_empty(), "a merged group must not create a second titleset: {extra:?}");
-    let xml = &report.authoring_xml;
-    assert_eq!(xml.matches("<titleset>").count(), 1);
-    let titles = &xml[xml.find("<titles>").unwrap()..xml.find("</titles>").unwrap()];
-    assert_eq!(titles.matches("<pgc>").count(), 1, "one title PGC");
-    assert_eq!(xml.matches(r#"<vob file="title_"#).count(), 2, "{xml}");
-    // Both members were encoded in the first member's 16:9 aspect.
-    assert!(report.titles.iter().all(|t| t.aspect.as_str() == "16:9"));
+    let inputs = vec![clip("a.mkv", "640x360", 3), clip("b.mkv", "640x480", 3)];
+    // One job streams both members into the VOBs in order; with more job slots than titlesets
+    // every member is its own job writing an `.mpg` that authoring muxes.
+    for (mode, jobs) in [("streamed", Some(1)), ("parallel", None)] {
+        let opts = BuildOptions {
+            inputs: inputs.clone(),
+            disc: DiscType::Dvd5,
+            template: PathBuf::from(TEMPLATE),
+            output: dir.join(mode),
+            parallel_jobs: jobs,
+            chapters: dvd::ChapterSettings { interval_secs: 300.0, ..Default::default() },
+            selections: vec![StreamSelection::default(), StreamSelection { merge_with_previous: true, ..Default::default() }],
+            ..Default::default()
+        };
+        let report = rt.block_on(dvd::build_dvd(&opts, &mut |_| {})).unwrap_or_else(|e| panic!("{mode}: build failed: {e}"));
+        let vts = &report.video_ts;
+        let vob = std::fs::metadata(vts.join("VTS_01_1.VOB")).map(|m| m.len()).unwrap_or(0);
+        assert!(vob > 500_000, "{mode}: both members are in the VOB ({vob} bytes)");
+        let extra: Vec<_> = std::fs::read_dir(vts).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("VTS_02_")).collect();
+        assert!(extra.is_empty(), "{mode}: a merged group must not create a second titleset: {extra:?}");
+        let xml = &report.authoring_xml;
+        assert_eq!(xml.matches("<titleset>").count(), 1);
+        let titles = &xml[xml.find("<titles>").unwrap()..xml.find("</titles>").unwrap()];
+        assert_eq!(titles.matches("<pgc>").count(), 1, "{mode}: one title PGC");
+        assert_eq!(xml.matches(r#"<vob file="title_"#).count(), 2, "{xml}");
+        // Both members were encoded in the first member's 16:9 aspect.
+        assert!(report.titles.iter().all(|t| t.aspect.as_str() == "16:9"));
+    }
     std::fs::remove_dir_all(&dir).ok();
 }
 

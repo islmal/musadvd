@@ -2294,7 +2294,12 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
         (false, true) => tr(opts.ui_lang, "passes_1_fast"),
         (false, false) => tr(opts.ui_lang, "passes_1"),
     };
-    let encode_jobs = heavy_jobs.min(ts_count).max(1);
+    // Streaming into VTS_xx_1.VOB keeps a titleset's titles in order, one after another. With fewer
+    // titlesets than job slots (e.g. 200 episodes merged into 3 titles) that leaves most cores idle,
+    // so then every title is its own job writing `<stem>.mpg`, muxed into the VOBs when authoring.
+    let stream = ts_count >= heavy_jobs || ts_count == count;
+    let units: Vec<std::ops::Range<usize>> = if stream { groups.clone() } else { (0..count).map(|i| i..i + 1).collect() };
+    let encode_jobs = heavy_jobs.min(units.len()).max(1);
     log(Event::Step(format!(
         "Encoding {count} titles ({passes}, {encode_jobs} in parallel, {} kbps video, {} {}×{})",
         plan.video_kbps,
@@ -2308,8 +2313,8 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
     std::fs::create_dir_all(&video_ts_work).at(&video_ts_work)?;
     std::fs::create_dir_all(dvd_dest.join("AUDIO_TS")).at(&dvd_dest)?;
     let done_titles_atomic = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    type TitlesetEncodeOutput = (Vec<(TitleReport, Option<&'static str>)>, crate::dvd_mux::PreMuxedTitleset);
-    let jobs: Vec<Job<TitlesetEncodeOutput>> = groups
+    type TitlesetEncodeOutput = (Vec<(TitleReport, Option<&'static str>)>, Option<crate::dvd_mux::PreMuxedTitleset>);
+    let jobs: Vec<Job<TitlesetEncodeOutput>> = units
         .iter()
         .enumerate()
         .map(|(ts_idx, g)| {
@@ -2327,15 +2332,19 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
                 };
                 let pal = tv == TvStandard::Pal;
                 let wide = members[0].aspect == Aspect::Wide;
-                let session = Arc::new(std::sync::Mutex::new(Some(crate::dvd_mux::StreamVobSession::new(files, &vob_names, pal, wide))));
+                let session = stream.then(|| Arc::new(std::sync::Mutex::new(Some(crate::dvd_mux::StreamVobSession::new(files, &vob_names, pal, wide)))));
                 let group_secs: f64 = members.iter().map(|m| m.info.duration_secs.max(1.0)).sum::<f64>().max(1.0);
                 let mut done_secs = 0.0f64;
                 let mut done_frames = 0.0f64;
                 let mut results = Vec::with_capacity(members.len());
                 for (vnum, t) in members.iter().enumerate() {
                     let video_kbps = t.copy_kbps.unwrap_or_else(|| plan_video_kbps.min(DVD_MAX_TOTAL_KBPS.saturating_sub(t.audio_kbps())));
-                    let sink = crate::dvd_mux::OwnedStreamVobSink::new(session.clone(), vnum)
-                        .map_err(|e| AuthorError::Native(e.to_string()))?;
+                    let sink: Option<Box<dyn std::io::Write + Send>> = match &session {
+                        Some(s) => Some(Box::new(
+                            crate::dvd_mux::OwnedStreamVobSink::new(s.clone(), vnum).map_err(|e| AuthorError::Native(e.to_string()))?,
+                        )),
+                        None => None,
+                    };
                     let m_secs = t.info.duration_secs.max(1.0);
                     let member_progress = progress.slice(done_secs / group_secs, m_secs / group_secs, done_frames);
                     let res = encode_title(EncodeTitleParams {
@@ -2349,7 +2358,7 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
                         tv,
                         resolution,
                         progress: member_progress.clone(),
-                        sink: Some(Box::new(sink)),
+                        sink,
                     })
                     .await?;
                     done_secs += m_secs;
@@ -2359,30 +2368,34 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
                     member_progress.report(1.0);
                     results.push(res);
                 }
-                let premuxed = session
-                    .lock()
-                    .map_err(|_| AuthorError::Native("stream session poisoned".into()))?
-                    .take()
-                    .ok_or_else(|| AuthorError::Native("stream session missing".into()))?
-                    .finish()
-                    .map_err(|e| AuthorError::Native(e.to_string()))?;
+                let premuxed = match session {
+                    Some(s) => Some(
+                        s.lock()
+                            .map_err(|_| AuthorError::Native("stream session poisoned".into()))?
+                            .take()
+                            .ok_or_else(|| AuthorError::Native("stream session missing".into()))?
+                            .finish()
+                            .map_err(|e| AuthorError::Native(e.to_string()))?,
+                    ),
+                    None => None,
+                };
                 Ok((results, premuxed))
             })
         })
         .collect();
 
     // Overall progress: per-titleset fractions weighted by duration, throttled for smooth UIs.
-    let weights: Vec<f64> = groups
+    let weights: Vec<f64> = units
         .iter()
         .map(|g| titles[g.clone()].iter().map(|t| t.info.duration_secs.max(1.0)).sum::<f64>() / total_secs.max(1.0))
         .collect();
-    let mut fractions = vec![0.0f64; ts_count];
+    let mut fractions = vec![0.0f64; units.len()];
     let mut last_emit = std::time::Instant::now();
     let mut last_overall = -1.0f64;
-    let labels: Vec<String> = groups.iter().map(|g| titles[g.start].label.clone()).collect();
+    let labels: Vec<String> = units.iter().map(|g| titles[g.start].label.clone()).collect();
     // Remaining time: frames of all titlesets against the encoders' fps, then authoring; the
     // image + burn estimate assumes the default speed (DVD-5 max, DVD-9 4x) with verification.
-    let frames: Vec<f64> = groups
+    let frames: Vec<f64> = units
         .iter()
         .map(|g| titles[g.clone()].iter().map(|t| t.info.duration_secs * output_fps(tv)).sum())
         .collect();
@@ -2443,7 +2456,9 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
             reports.push(rep);
             hwaccels.push(hw);
         }
-        premuxed.push(pm);
+        if stream {
+            premuxed.push(pm);
+        }
     }
     if let Some(hw) = hwaccels.iter().flatten().next() {
         log(Event::Step(tf!(opts.ui_lang, "gpu_decode", hw = hw)));
@@ -2510,14 +2525,18 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
     let authoring_xml = author::dvdauthor_xml(&layout)?;
     std::fs::write(work.join("dvdauthor.xml"), &authoring_xml)?;
     log(Event::Phase(BuildPhase::Authoring));
-    let vob_bytes: f64 = premuxed.iter().map(|p| p.bytes_written as f64).sum();
+    // Streamed VOB bytes, or the per-title `.mpg` files the authoring step muxes.
+    let vob_bytes: f64 = if stream {
+        premuxed.iter().flatten().map(|p| p.bytes_written as f64).sum()
+    } else {
+        titles.iter().filter_map(|t| std::fs::metadata(work.join(format!("{}.mpg", t.stem))).ok()).map(|m| m.len() as f64).sum()
+    };
     let burn_estimate = Some(eta::image_and_burn_secs(eta::Medium::Dvd, vob_bytes, eta::default_speed_x(eta::Medium::Dvd, dual_layer), true, dual_layer));
     log(Event::Eta(Eta::localized(opts.ui_lang, JobPhase::Authoring, None, Some(eta::authoring_secs(vob_bytes)), burn_estimate)));
     log(Event::Step(tr(opts.ui_lang, "authoring_created")));
     cancel.check()?;
     let authoring_log = {
         let (work, dest) = (work.clone(), work.join(&layout.dest));
-        let premuxed: Vec<Option<crate::dvd_mux::PreMuxedTitleset>> = premuxed.into_iter().map(Some).collect();
         cancellable(cancel, async move {
             tokio::task::spawn_blocking(move || author::author_dvd_with_premuxed(&layout, &work, &dest, premuxed))
                 .await
