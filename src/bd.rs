@@ -846,9 +846,17 @@ pub async fn build_bd(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send)) 
     let mut titles: Vec<BdTitle> = Vec::new();
     // Probe all inputs concurrently (bounded by CPUs), collected by index so the error of the
     // first failing input in order is the one reported; dropping the JoinSet on cancel aborts them.
+    // Real DTS-HD MA rates cost a full demux each, so they are measured inside the parallel probe
+    // tasks: only for the used tracks (all of them when the video copy check subtracts the audio
+    // from the file size).
+    let select_opts = opts.clone();
     let probed = cancellable(cancel, async {
-        probe::probe_all(&tools.ffprobe, &opts.inputs, available_cpus())
-            .await
+        probe::probe_all_with(&tools.ffprobe, &opts.inputs, available_cpus(), move |i, info| {
+            let sel = select_opts.selections.get(i).cloned().unwrap_or_default();
+            let (audio, ..) = select_streams(info, &sel, &select_opts, "");
+            if probe::video_rate_needs_all_audio(info) { (0..info.audio.len()).collect() } else { audio }
+        })
+        .await
             .map_err(|e| BuildError::Internal(format!("probe task failed: {e}")))
     })
     .await?;
@@ -866,14 +874,6 @@ pub async fn build_bd(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send)) 
         for note in notes {
             warn(log, note);
         }
-        // Real DTS-HD MA rates cost a full demux each: only for the used tracks (all of them
-        // when the video copy check subtracts the audio from the file size).
-        let only = (!probe::video_rate_needs_all_audio(&info)).then_some(audio.as_slice());
-        cancellable(cancel, async {
-            probe::measure_dtshd_ma(&tools.ffprobe, &mut info, only).await;
-            Ok::<_, BuildError>(())
-        })
-        .await?;
         apply_selection(&mut info, &sel, &label)?;
         if info.video.as_ref().is_some_and(|v| v.crop.is_some()) && subs.iter().any(|&s| info.subtitles[s].kind == SubtitleKind::Bitmap) {
             warn(log, tf!(opts.ui_lang, "bd_pgs_crop_warn", label = label));

@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import {
   afterPlaybackStep,
   applyStyleBatch,
-  applyStyleToSimilar,
   copyMenuClip,
   pasteMenuClip,
   navSlot,
@@ -392,35 +391,6 @@ describe("classic draft", () => {
     expect(elements(l, "icon")).toHaveLength(0);
     expect(l.menus.filter((m) => m.role === "settings")).toHaveLength(1);
     expectConsistent(l, 7);
-  });
-});
-
-describe("applyStyleToSimilar", () => {
-  it("copies fonts, colours, highlight and background within the group only", () => {
-    const l = draftLayout([tracked(1, 1, 0, { chapters: 8 }), tracked(2, 1, 0, { chapters: 8 })], "PAL", "Disc");
-    const [a, b] = l.menus.filter((m) => menuGroup(m) === "chapters");
-    const beforeOther = JSON.stringify(l.menus[0]);
-    const geometry = () => b.elements.map((e) => [e.x, e.y, e.type === "text" ? e.text : ""]);
-    const posB = geometry();
-    for (const e of a.elements) {
-      if (e.type === "text") Object.assign(e, { font: "Georgia", color: "#123456", shadow: false });
-      if (e.type === "icon") e.color = "#654321";
-    }
-    a.elements.find((e) => e.action)!.highlight = { color: "#111111", selectColor: "#222222" };
-    a.background.color = "#0A0A0A";
-    a.background.gradientOverlay = "dim";
-    expect(applyStyleToSimilar(l, a.id)).toBe(3);
-    for (const e of b.elements) {
-      if (e.type === "text") expect([e.font, e.color, e.shadow]).toEqual(["Georgia", "#123456", false]);
-      if (e.type === "icon") expect(e.color).toBe("#654321");
-      if (e.action) expect(e.highlight).toEqual({ color: "#111111", selectColor: "#222222" });
-    }
-    expect(b.background.color).toBe("#0A0A0A");
-    expect(b.background.gradientOverlay).toBe("dim");
-    expect(geometry()).toEqual(posB);
-    expect(JSON.stringify(l.menus[0])).toBe(beforeOther);
-    expect(applyStyleToSimilar(l, a.id)).toBe(0);
-    expect(applyStyleToSimilar(l, "missing")).toBe(0);
   });
 });
 

@@ -15,7 +15,7 @@ import { autoSplitPoints, chapterOverflows, dropExternalKind, mergeBlock, mixSub
 import { ac3EncodeKbps, autoMenuAspect, fpsMatches, overflowHintKey, tvMismatch } from "./discRules";
 import { fontPicker } from "./fontPicker";
 import { openUpdateDialog } from "./updateDialog";
-import { modal } from "./studio/ui";
+import { el as h, modal } from "./studio/ui";
 import { bitsPerPixel, dvdResOf, frameOf, qualityHint, rate, ratingKey } from "./quality";
 import { loadRecent, pushRecent, removeRecent } from "./recent";
 import { renderLanding } from "./landing";
@@ -267,26 +267,6 @@ function saveSettings() {
 // ---------------------------------------------------------------------------
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
-
-type Child = Node | string | null | undefined | false;
-
-/** Creates an element; strings become text nodes (never parsed as HTML). */
-function h<K extends keyof HTMLElementTagNameMap>(
-  tag: K,
-  props: Partial<Record<string, unknown>> = {},
-  ...children: Child[]
-): HTMLElementTagNameMap[K] {
-  const el = document.createElement(tag);
-  for (const [k, v] of Object.entries(props)) {
-    if (v === undefined || v === null || v === false) continue;
-    if (k === "class") el.className = String(v);
-    else if (k.startsWith("on") && typeof v === "function") el.addEventListener(k.slice(2), v as EventListener);
-    else if (k in el && typeof v !== "string") (el as unknown as Record<string, unknown>)[k] = v;
-    else el.setAttribute(k, v === true ? "" : String(v));
-  }
-  for (const c of children) if (c !== null && c !== undefined && c !== false) el.append(c);
-  return el;
-}
 
 function fmtTime(secs: number): string {
   const s = Math.max(0, Math.round(secs));
@@ -610,16 +590,17 @@ async function addFiles(paths: string[]): Promise<Title[]> {
   const added: Title[] = [];
   state.probing += videos.length;
   renderFooter();
+  // Taken once: the layout is synced a single time after the loop, not per file.
+  const oldPaths =
+    state.titles.length > 0
+      ? editorTitles().map((t) => t.path)
+      : state.customLayoutKey
+        ? state.customLayoutKey.split("\n").filter(Boolean)
+        : [];
   for (const path of videos) {
     status(tr("main.analysiere", { path }));
     try {
       const meta = await probeFile(path);
-      const oldPaths =
-        state.titles.length > 0
-          ? editorTitles().map((t) => t.path)
-          : state.customLayoutKey
-            ? state.customLayoutKey.split("\n").filter(Boolean)
-            : [];
       const sortedChapters = [...meta.chapters].sort((a, b) => a.startSecs - b.startSecs);
       const title: Title = {
         id: nextId++,
@@ -650,16 +631,16 @@ async function addFiles(paths: string[]): Promise<Title[]> {
       state.titles.push(title);
       added.push(title);
       if (state.selected === null) state.selected = title.id;
-      syncMenuAfterChange(oldPaths);
       status(tr("main.hinzugefuegt", { fileName: meta.fileName }));
     } catch (e) {
       status(`${path}: ${e}`, "error");
     } finally {
       state.probing--;
-      renderAll();
-      scheduleCalc();
     }
   }
+  if (added.length > 0) syncMenuAfterChange(oldPaths);
+  renderAll();
+  scheduleCalc();
   return added;
 }
 
@@ -1327,13 +1308,33 @@ function bdScanKey(t: Title): string | null {
   return `${isAvchd() ? "avchd" : "bd"}:${f.rate}`;
 }
 
+// Each scan spawns an ffmpeg; run at most two at once.
+const BD_SCAN_MAX = 2;
+let bdScansRunning = 0;
+const bdScanQueue: Array<() => void> = [];
+function queueBdScan<T>(job: () => Promise<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const run = () => {
+      bdScansRunning++;
+      job()
+        .then(resolve, reject)
+        .finally(() => {
+          bdScansRunning--;
+          bdScanQueue.shift()?.();
+        });
+    };
+    if (bdScansRunning < BD_SCAN_MAX) run();
+    else bdScanQueue.push(run);
+  });
+}
+
 function scheduleBdScans() {
   for (const t of state.titles) {
     const key = bdScanKey(t);
     if (!key || t.bdScan?.key === key) continue;
     const rate = key.slice(key.indexOf(":") + 1);
     t.bdScan = { key, status: "pending", issue: null };
-    void scanBdCopy(t.meta.path, currentDisc(), rate).then(
+    void queueBdScan(() => scanBdCopy(t.meta.path, currentDisc(), rate)).then(
       (res) => {
         if (t.bdScan?.key !== key) return;
         t.bdScan = { key, status: "done", issue: res.issue };
@@ -1342,9 +1343,10 @@ function scheduleBdScans() {
         renderFooter();
         scheduleCalc();
       },
-      () => {
+      (err) => {
         if (t.bdScan?.key !== key) return;
-        t.bdScan = { key, status: "done", issue: null };
+        // A failed check must not read as "no issue": the title then shows Re-encode.
+        t.bdScan = { key, status: "done", issue: String(err) };
       },
     );
   }
@@ -1798,6 +1800,9 @@ function renderTabs() {
         value: t.label,
         oninput: (e: Event) => {
           t.label = (e.target as HTMLInputElement).value;
+        },
+        // Redraw/layout sync only once the edit is committed (blur or Enter), not per keystroke.
+        onchange: () => {
           renderTitleList();
           if (!state.customLayoutEdited) syncMenuAfterChange(null);
         },

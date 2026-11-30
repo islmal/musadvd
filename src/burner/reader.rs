@@ -130,7 +130,9 @@ pub(crate) fn read_resilient(
     bad: &mut Vec<u64>,
     cancel: &AtomicBool,
 ) -> Result<(), ReadError> {
-    if attempt(src, lba, buf, retries, cancel)?.is_ok() {
+    // One try per chunk: the retries belong to the per-sector pass, else a single bad sector
+    // costs `retries + 1` failed chunk reads first.
+    if attempt(src, lba, buf, 0, cancel)?.is_ok() {
         return Ok(());
     }
     for (i, sector) in buf.as_chunks_mut::<S>().0.iter_mut().enumerate() {
@@ -362,6 +364,17 @@ mod tests {
         assert_eq!(r.bad, [21, 22]);
         assert_eq!(std::fs::read(dir.join("b.iso")).unwrap(), expect, "the rest is intact, bad sectors are zero");
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_bad_chunk_is_tried_once_before_the_sector_pass() {
+        let mut disc = FakeDisc::pattern(8);
+        disc.fail.insert(3, u32::MAX);
+        let mut buf = vec![0u8; 8 * S];
+        let mut bad = vec![];
+        read_resilient(&mut disc, 0, &mut buf, 4, true, &mut bad, &AtomicBool::new(false)).unwrap();
+        assert_eq!(bad, [3]);
+        assert_eq!(disc.reads, 1 + 7 + 5, "1 chunk try, 7 good sectors, 5 tries for the bad one");
     }
 
     #[test]

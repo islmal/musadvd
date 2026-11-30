@@ -69,7 +69,6 @@
  "studio.layerbreak.uebernehmen": "Применить",
  "studio.layerbreak.schliessen": "Закрыть",
  "studio.layerbreak.layerwechselIfoInspektor": "Смена слоя (инспектор IFO)",
- "studio.layerbreak.schicht0Schicht1": "Слой 0: {fmtSectors}, слой 1: {fmtSectors2}",
  "studio.tools.discImages": "Образы дисков",
  "studio.tools.dateiWaehlen": "Выбрать файл …",
  "studio.tools.aendertDieBezeichnungDirekt": "Изменяет метку тома прямо в образе (ISO 9660, Joliet и UDF; контрольные суммы пересчитываются). Разрешено: A–Z, 0–9 и _.",

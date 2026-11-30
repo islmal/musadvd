@@ -340,7 +340,7 @@ pub async fn studio_image_scrambled(image: String) -> Option<bool> {
 }
 
 #[tauri::command]
-pub fn studio_write_image(
+pub async fn studio_write_image(
     app: AppHandle,
     state: State<'_, StudioState>,
     app_state: State<'_, AppState>,
@@ -349,7 +349,7 @@ pub fn studio_write_image(
     speed: String,
     erase: bool,
 ) -> Result<(), String> {
-    let drive = drive_by_id(&drive_id)?;
+    let drive = blocking(move || drive_by_id(&drive_id)).await?;
     run(app, &state, &app_state, move |ctx| {
         let mut o = studio::write_image(ctx, &drive, Path::new(&image), &speed, erase)?;
         delete_image(ctx, Path::new(&image), &mut o);
@@ -358,7 +358,7 @@ pub fn studio_write_image(
 }
 
 #[tauri::command]
-pub fn studio_write_files(
+pub async fn studio_write_files(
     app: AppHandle,
     state: State<'_, StudioState>,
     app_state: State<'_, AppState>,
@@ -367,7 +367,7 @@ pub fn studio_write_files(
     speed: String,
     erase: bool,
 ) -> Result<(), String> {
-    let drive = drive_by_id(&drive_id)?;
+    let drive = blocking(move || drive_by_id(&drive_id)).await?;
     run(app, &state, &app_state, move |ctx| {
         let plan = plan_of(&input, &ctx.settings.build).map_err(|e| e.to_string())?;
         studio::write_files(ctx, &drive, &plan, &speed, erase)
@@ -375,7 +375,7 @@ pub fn studio_write_files(
 }
 
 #[tauri::command]
-pub fn studio_discovery(
+pub async fn studio_discovery(
     app: AppHandle,
     state: State<'_, StudioState>,
     app_state: State<'_, AppState>,
@@ -383,19 +383,19 @@ pub fn studio_discovery(
     speed: String,
     sectors: Option<u64>,
 ) -> Result<(), String> {
-    let drive = drive_by_id(&drive_id)?;
+    let drive = blocking(move || drive_by_id(&drive_id)).await?;
     run(app, &state, &app_state, move |ctx| studio::discovery(ctx, &drive, &speed, sectors))
 }
 
 #[tauri::command]
-pub fn studio_erase(
+pub async fn studio_erase(
     app: AppHandle,
     state: State<'_, StudioState>,
     app_state: State<'_, AppState>,
     drive_id: String,
     full: bool,
 ) -> Result<(), String> {
-    let drive = drive_by_id(&drive_id)?;
+    let drive = blocking(move || drive_by_id(&drive_id)).await?;
     run(app, &state, &app_state, move |ctx| {
         studio::erase(ctx, &drive, full)?;
         Ok(studio::Outcome { ok: true, message: if full { "Disc erased (full)." } else { "Disc erased (quick)." }.into(), ..Default::default() })
@@ -403,8 +403,8 @@ pub fn studio_erase(
 }
 
 #[tauri::command]
-pub fn studio_read(app: AppHandle, state: State<'_, StudioState>, app_state: State<'_, AppState>, drive_id: String, output: String) -> Result<(), String> {
-    let drive = drive_by_id(&drive_id)?;
+pub async fn studio_read(app: AppHandle, state: State<'_, StudioState>, app_state: State<'_, AppState>, drive_id: String, output: String) -> Result<(), String> {
+    let drive = blocking(move || drive_by_id(&drive_id)).await?;
     run(app, &state, &app_state, move |ctx| studio::read(ctx, &drive, Path::new(&output)))
 }
 
@@ -417,8 +417,8 @@ pub fn studio_build(app: AppHandle, state: State<'_, StudioState>, app_state: St
 }
 
 #[tauri::command]
-pub fn studio_verify(app: AppHandle, state: State<'_, StudioState>, app_state: State<'_, AppState>, drive_id: String, image: Option<String>) -> Result<(), String> {
-    let drive = drive_by_id(&drive_id)?;
+pub async fn studio_verify(app: AppHandle, state: State<'_, StudioState>, app_state: State<'_, AppState>, drive_id: String, image: Option<String>) -> Result<(), String> {
+    let drive = blocking(move || drive_by_id(&drive_id)).await?;
     run(app, &state, &app_state, move |ctx| studio::verify(ctx, &drive, image.as_deref().map(Path::new)))
 }
 

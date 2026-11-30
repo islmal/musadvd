@@ -295,6 +295,8 @@ struct Live {
     speed: f64,
     batch: Vec<Sample>,
     flushed: Instant,
+    /// Phase, time and fraction of the last emitted progress event (throttle state).
+    last_progress: Option<(String, Instant, f64)>,
 }
 
 /// Samples the position of an operation (graph data) and turns it into progress events.
@@ -309,7 +311,7 @@ impl Recorder {
         let g = &ctx.settings.graph;
         Arc::new(Recorder {
             sampler: Mutex::new(Sampler::new(g.sample_ms, one_x, g.capture_cpu)),
-            live: Mutex::new(Live { lba: 0, main: 0, device: None, speed: 0.0, batch: Vec::new(), flushed: Instant::now() }),
+            live: Mutex::new(Live { lba: 0, main: 0, device: None, speed: 0.0, batch: Vec::new(), flushed: Instant::now(), last_progress: None }),
             emit: ctx.emit.clone(),
         })
     }
@@ -334,7 +336,16 @@ impl Recorder {
     }
 
     fn progress(&self, phase: &str, fraction: f64, total: u64, eta_secs: Option<f64>, message: &str) {
-        let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        // Read/verify call this every 64 KB (~400k times per disc); the UI needs ~10 updates/s.
+        let due = match &live.last_progress {
+            Some((p, at, f)) => p != phase || fraction >= 1.0 || at.elapsed() >= Duration::from_millis(100) || (fraction - f).abs() >= 0.001,
+            None => true,
+        };
+        if !due {
+            return;
+        }
+        live.last_progress = Some((phase.to_string(), Instant::now(), fraction));
         let lba = if phase == "writing" && live.lba > 0 { live.lba } else { (fraction * total as f64) as u64 };
         (self.emit)(Event::Progress(Progress {
             phase: phase.into(),

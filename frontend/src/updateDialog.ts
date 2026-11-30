@@ -2,17 +2,10 @@
 import type { Update } from "@tauri-apps/plugin-updater";
 import { onUpdateLog, onUpdateProgress, selfUpdate, updateInstallMode, type InstallMode } from "./api";
 import { t } from "./i18n";
+import { el as h } from "./studio/ui";
 
-function el<K extends keyof HTMLElementTagNameMap>(
-  tag: K,
-  cls: string,
-  text?: string,
-): HTMLElementTagNameMap[K] {
-  const e = document.createElement(tag);
-  e.className = cls;
-  if (text !== undefined) e.textContent = text;
-  return e;
-}
+// Positional (tag, class, text) wrapper over the shared builder; keeps the call sites short.
+const el = <K extends keyof HTMLElementTagNameMap>(tag: K, cls: string, text?: string) => h(tag, { class: cls }, text);
 
 const mb = (n: number) => `${(n / 1048576).toFixed(1)} MB`;
 

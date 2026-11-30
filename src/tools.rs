@@ -137,17 +137,34 @@ fn parse_progress_line(line: &str, duration_secs: f64, p: &mut FfmpegProgress) -
 async fn drive_ffmpeg_stderr(
     stderr: tokio::process::ChildStderr,
     duration_secs: f64,
+    progress: impl FnMut(FfmpegProgress),
+) -> String {
+    drive_ffmpeg_reader(stderr, duration_secs, progress).await
+}
+
+/// Raw-byte line loop: `lines()` stops at the first non-UTF-8 line (e.g. Windows-1251 tags),
+/// which would freeze progress and drop the rest of the log.
+async fn drive_ffmpeg_reader(
+    reader: impl tokio::io::AsyncRead + Unpin,
+    duration_secs: f64,
     mut progress: impl FnMut(FfmpegProgress),
 ) -> String {
     let mut log = String::new();
     let mut p = FfmpegProgress::default();
-    let mut lines = BufReader::new(stderr).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        match parse_progress_line(&line, duration_secs, &mut p) {
+    let mut reader = BufReader::new(reader);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        if !matches!(reader.read_until(b'\n', &mut buf).await, Ok(n) if n > 0) {
+            break;
+        }
+        let line = String::from_utf8_lossy(&buf);
+        let line = line.trim_end_matches(['\r', '\n']);
+        match parse_progress_line(line, duration_secs, &mut p) {
             Some(true) => progress(p),
             Some(false) => {}
             None => {
-                log.push_str(&line);
+                log.push_str(line);
                 log.push('\n');
             }
         }
@@ -1195,6 +1212,16 @@ mod tests {
         // Error messages are not progress.
         assert_eq!(parse_progress_line("[mpeg2video @ 0x1] buffer underflow", 20.0, &mut p), None);
         assert_eq!(parse_progress_line("Error opening input: No such file", 20.0, &mut p), None);
+    }
+
+    #[test]
+    fn stderr_reader_survives_invalid_utf8() {
+        let input: &[u8] = b"title=\xE0\xE1\xE2 cp1251\r\nframe=250\r\nprogress=continue\r\nlast line\r\n";
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let mut ticks = 0;
+        let log = rt.block_on(drive_ffmpeg_reader(input, 20.0, |_| ticks += 1));
+        assert_eq!(ticks, 1);
+        assert!(log.starts_with("title=") && log.ends_with("last line\n") && !log.contains('\r'), "{log:?}");
     }
 
     #[test]

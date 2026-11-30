@@ -6,6 +6,8 @@
 
 use std::borrow::Cow;
 
+use rayon::prelude::*;
+
 use crate::igs::{ods_segments, rgb_to_ycrcb, rle_encode, segment, IgObject};
 use crate::subpic::Picture;
 use crate::textsub::{render_cue_on, Canvas, Cue};
@@ -227,8 +229,9 @@ pub fn build_sup_from_pictures(pictures: &[Picture], canvas_size: (u32, u32), fp
 
 /// `.sup` of `cues` on `canvas` for a video of `fps`; cue times snap to video frames.
 pub fn build_sup(cues: &[Cue], canvas: &Canvas, fps: (u32, u32)) -> Vec<u8> {
+    // Indexed par_iter keeps cue order on collect.
     let pictures: Vec<Picture> = cues
-        .iter()
+        .par_iter()
         .filter_map(|cue| {
             let (image, x, y) = render_cue_on(canvas, &cue.lines)?;
             Some(Picture { start: cue.start, end: cue.end, forced: false, x, y, image })

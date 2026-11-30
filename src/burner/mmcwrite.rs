@@ -227,32 +227,7 @@ impl Drive<'_> {
     /// slim drives cannot, so the user is told to push it in. Gives up after 3 minutes and lets the
     /// read report the problem.
     fn wait_for_closed_tray(&self, tx: &Sender<BurnProgress>) -> Result<(), BurnError> {
-        let start = Instant::now();
-        let (mut asked, mut warned) = (false, false);
-        loop {
-            let r = self.t.exec(&spti::test_unit_ready(), DataDir::None, &mut [], 30)?;
-            let Some(s) = r.sense.filter(|_| !r.ok()) else { return Ok(()) };
-            let absent = s.key == 0x02 && s.asc == 0x3A;
-            if !absent && !s.recoverable() {
-                return Ok(());
-            }
-            if absent {
-                if !asked {
-                    asked = true;
-                    let _ = self.run("Closing the tray", &spti::start_stop_unit(false));
-                } else if !warned && start.elapsed() > Duration::from_secs(5) {
-                    warned = true;
-                    progress(tx, BurnPhase::Verifying, 0.0, "The drive cannot close its tray itself - push the tray in to verify the disc …");
-                }
-                if start.elapsed() > Duration::from_secs(180) {
-                    return Ok(());
-                }
-            }
-            if self.cancel.load(Ordering::Relaxed) {
-                return Err(BurnError::Cancelled);
-            }
-            sleep(Duration::from_secs(1));
-        }
+        super::wait_for_scsi_tray(self.t, self.cancel, tx)
     }
 
     /// Waits until the drive is ready again (after FORMAT UNIT).

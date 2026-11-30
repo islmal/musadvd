@@ -773,11 +773,17 @@ fn render_page(d: &Draw, p: RenderPageParams<'_>) -> Result<BdPage, LayoutError>
                 text_cov = Some(rotate_coverage(cov, e.rotation, frame.pixel_aspect, (x, y)));
             }
             Content::Image { src, fit, crop } => {
-                let mut src_img = image::open(src).map_err(|err| io_err(Path::new(src), &err))?.to_rgba8();
-                if let Some(c) = crop {
-                    src_img = crop_normalized(&src_img, c);
-                }
-                let fitted = fit_image(&src_img, w, h, *fit, frame.pixel_aspect, false);
+                // Cached: every page of a menu repeats the same (possibly 4K) background.
+                let decoded = crate::menu::open_rgba_cached(Path::new(src)).map_err(|err| io_err(Path::new(src), &err))?;
+                let cropped;
+                let src_img = match crop {
+                    Some(c) => {
+                        cropped = crop_normalized(&decoded.0, c);
+                        &cropped
+                    }
+                    None => &decoded.0,
+                };
+                let fitted = fit_image(src_img, w, h, *fit, frame.pixel_aspect, false);
                 // An invisible image button is a template overlay mask: its bright, opaque pixels are the highlight.
                 if e.action.is_some() && e.opacity == 0.0 {
                     text_cov = mask_coverage(&fitted).map(|cov| rotate_coverage(cov, e.rotation, frame.pixel_aspect, (x, y)));

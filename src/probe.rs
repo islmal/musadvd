@@ -491,21 +491,31 @@ pub async fn probe(ffprobe: &Path, path: &Path) -> Result<MediaInfo, ProbeError>
     Ok(info)
 }
 
-/// Duration in seconds of `path` from the container header only (no stream or chapter scan).
-/// Probes all inputs concurrently (at most `limit` at once). Results are in input order so the
-/// caller reports the first failing input; dropping the returned future aborts the probes.
-pub async fn probe_all(
+/// Probes all inputs concurrently (at most `limit` at once) and runs [`measure_dtshd_ma`] inside
+/// each task, so the full-file DTS-HD MA measurements overlap too. `measure(i, info)` returns the
+/// indices into `info.audio` of input `i` to measure (empty: none). Results are in input order so
+/// the caller reports the first failing input; dropping the returned future aborts the probes.
+pub async fn probe_all_with(
     ffprobe: &Path,
     inputs: &[PathBuf],
     limit: usize,
+    measure: impl Fn(usize, &MediaInfo) -> Vec<usize> + Send + Sync + 'static,
 ) -> Result<Vec<Result<MediaInfo, ProbeError>>, tokio::task::JoinError> {
     let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(limit.max(1)));
+    let measure = std::sync::Arc::new(measure);
     let mut set = tokio::task::JoinSet::new();
     for (i, input) in inputs.iter().enumerate() {
-        let (sem, ffprobe, input) = (sem.clone(), ffprobe.to_path_buf(), input.clone());
+        let (sem, ffprobe, input, measure) = (sem.clone(), ffprobe.to_path_buf(), input.clone(), measure.clone());
         set.spawn(async move {
             let _permit = sem.acquire_owned().await.expect("semaphore is never closed");
-            (i, probe(&ffprobe, &input).await)
+            let mut r = probe(&ffprobe, &input).await;
+            if let Ok(info) = &mut r {
+                let only = measure(i, info);
+                if !only.is_empty() {
+                    measure_dtshd_ma(&ffprobe, info, Some(&only)).await;
+                }
+            }
+            (i, r)
         });
     }
     let mut results: Vec<Option<_>> = inputs.iter().map(|_| None).collect();

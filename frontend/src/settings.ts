@@ -6,25 +6,9 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { defaultSettings, saveSettings, type AppSettings, type SettingsInfo } from "./api";
 import { DEFAULT_LABEL, MAX_LABEL, sanitizeLabel } from "./label";
 import { t } from "./i18n";
+import { el } from "./studio/ui";
 
 type Child = Node | string | null | undefined | false;
-
-function el<K extends keyof HTMLElementTagNameMap>(
-  tag: K,
-  props: Record<string, unknown> = {},
-  ...children: Child[]
-): HTMLElementTagNameMap[K] {
-  const e = document.createElement(tag);
-  for (const [k, v] of Object.entries(props)) {
-    if (v === undefined || v === null || v === false) continue;
-    if (k === "class") e.className = String(v);
-    else if (k.startsWith("on") && typeof v === "function") e.addEventListener(k.slice(2), v as EventListener);
-    else if (k in e && typeof v !== "string") (e as unknown as Record<string, unknown>)[k] = v;
-    else e.setAttribute(k, v === true ? "" : String(v));
-  }
-  for (const c of children) if (c !== null && c !== undefined && c !== false) e.append(c);
-  return e;
-}
 
 /** Language choices for the audio/subtitle defaults (names in the UI language). */
 const languages = (): [string, string][] => [

@@ -419,7 +419,8 @@ fn create_cell_address_table(vg: &VobGroup) -> Vec<u8> {
         }
         buf[at..at + bytes.len()].copy_from_slice(bytes);
     };
-    for vob in &vg.vobs {
+    // An empty VOB (e.g. a zero-byte menu file) has no cell: skip it instead of indexing vobu[-1].
+    for vob in vg.vobs.iter().filter(|v| !v.vobu.is_empty()) {
         let mut i = 0;
         while i < vob.vobu.len() {
             if i == 0 || vob.vobu[i].vobcellid != vob.vobu[i - 1].vobcellid {
@@ -437,9 +438,28 @@ fn create_cell_address_table(vg: &VobGroup) -> Vec<u8> {
         p += 12;
     }
     w4(&mut buf[4..], (p - 1) as u32);
-    w2(&mut buf, vg.vobs.len() as u32);
+    w2(&mut buf, vg.vobs.iter().filter(|v| !v.vobu.is_empty()).count() as u32);
     buf.resize(p.div_ceil(2048) * 2048, 0);
     buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dvd_mux::{Vob, Vobu};
+
+    fn vob(vobu: Vec<Vobu>) -> Vob {
+        Vob { fname: String::new(), vobu, vobid: 1, numcells: 0, pgc: 0, audch: vec![], buttoncoli: [0; 24] }
+    }
+
+    #[test]
+    fn cell_table_skips_empty_vobs() {
+        let one = Vobu { sector: 0, lastsector: 9, vobcellid: 0x0101, ..Default::default() };
+        let vg = VobGroup { vobs: vec![vob(vec![]), vob(vec![one])], ..Default::default() };
+        let t = create_cell_address_table(&vg);
+        assert_eq!(&t[..2], &[0, 1], "one cell");
+        assert_eq!(&t[8 + 8..8 + 12], &9u32.to_be_bytes());
+    }
 }
 
 fn create_vobuad(vg: &VobGroup) -> Vec<u8> {
