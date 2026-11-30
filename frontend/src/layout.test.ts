@@ -205,6 +205,12 @@ describe("draft menu choices", () => {
     expect(actions(draftLayout(eps, "PAL", "Disc", undefined, { chapterMenus: false, settingsMode: "global" }))).not.toContain("playChapter");
     expect(draftLayout(eps, "PAL", "Disc", undefined, { chapterMenus: false, settingsMode: "global" }).menus.some((m) => m.role === "root")).toBe(false);
   });
+  it("chapter grids: the thumbnail is each chapter's only button, captions just name it", () => {
+    const l = draftLayout([title(1, "a.mkv", { chapters: 4 })], "PAL", "Disc", undefined, { settingsMode: "none" });
+    const chapters = l.menus.flatMap((m) => m.elements).filter((e) => e.action?.type === "playChapter");
+    expect(chapters).toHaveLength(4);
+    expect(chapters.every((e) => e.type === "video")).toBe(true);
+  });
   it("the thumbnail is the only button: chapter titles open their root menu, others play", () => {
     const mixed = [title(1, "a.mkv", { chapters: 4 }), title(2, "b.mkv")];
     const l = draftLayout(mixed, "PAL", "Disc", undefined, { theme: "classic", settingsMode: "none" });

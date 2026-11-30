@@ -713,8 +713,10 @@ function buildTitleSubmenus(
         const x = 60 + (slot % 3) * 210;
         const y = Y(110 + Math.floor(slot / 3) * 170);
         const play: Action = { type: "playChapter", title: n, chapter: c + 1 };
+        // The thumbnail is the chapter's one button; the caption only names it, so the highlight is
+        // the thumbnail's frame (caption glyphs in the mask make highlight rows costly to encode).
         m.elements.push(video(x, y, 180, Y(101), n, t.chapterStarts?.[c] ?? null, play));
-        m.elements.push(text(x, y + Y(105), 180, Y(30), chapterLabel(t, c + 1), { size: 18, action: play }));
+        m.elements.push(text(x, y + Y(105), 180, Y(30), chapterLabel(t, c + 1), { size: 18 }));
       }
     }
     const bottom = Y(490);
