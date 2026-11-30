@@ -148,6 +148,9 @@ pub struct SubtitleStream {
     /// Bitmap canvas size, if reported.
     pub width: Option<u32>,
     pub height: Option<u32>,
+    /// PGS track that looks like a disc's regional placeholder ([`is_placeholder_pgs`]): shown to
+    /// the user but not selected automatically.
+    pub placeholder: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -193,12 +196,22 @@ pub struct ExternalSubtitleInfo {
     pub title: Option<String>,
     pub forced: bool,
     pub supported: bool,
+    /// Like [`SubtitleStream::placeholder`].
+    #[serde(default)]
+    pub placeholder: bool,
 }
 
 impl ExternalSubtitleInfo {
     pub fn subtitle_kind(&self) -> SubtitleKind {
         if self.kind == "bitmap" { SubtitleKind::Bitmap } else { SubtitleKind::Text }
     }
+}
+
+/// Whether a PGS track with `display_sets` pictures and `bytes` of data is a placeholder: commercial
+/// Blu-rays carry dummy tracks (a single blank bitmap, 2–3 KB) so every regional playlist has the
+/// same track list. Unknown counts never flag a track.
+pub fn is_placeholder_pgs(display_sets: Option<u64>, bytes: Option<u64>) -> bool {
+    display_sets.is_some_and(|n| n <= 2) || bytes.is_some_and(|b| b < 10 * 1024)
 }
 
 // ---------------------------------------------------------------------------
@@ -224,6 +237,25 @@ struct RawTags {
     language: Option<String>,
     title: Option<String>,
     name: Option<String>,
+    /// Everything else, e.g. mkvmerge/MakeMKV statistics tags (`NUMBER_OF_FRAMES`, `NUMBER_OF_BYTES-eng`).
+    #[serde(flatten)]
+    other: std::collections::HashMap<String, serde_json::Value>,
+}
+
+impl RawTags {
+    /// Numeric tag `name`, also under its language-suffixed spelling (`name-eng`).
+    fn stat(&self, name: &str) -> Option<u64> {
+        self.other.iter().find_map(|(k, v)| {
+            let base = k.split_once('-').map_or(k.as_str(), |(b, _)| b);
+            if !base.eq_ignore_ascii_case(name) {
+                return None;
+            }
+            match v {
+                serde_json::Value::String(t) => t.trim().parse().ok(),
+                v => v.as_u64(),
+            }
+        })
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -369,12 +401,16 @@ pub fn parse_ffprobe_json(path: &Path, json: &str) -> Result<MediaInfo, ProbeErr
             Some("subtitle") => info.subtitles.push(SubtitleStream {
                 index: s.index,
                 kind: subtitle_kind(&codec),
-                codec,
+                // shortcut: only Matroska statistics tags are read (free); untagged m2ts/ts sources
+                // would need a full demux per probe, add one if placeholders there become a problem.
+                placeholder: codec == "hdmv_pgs_subtitle"
+                    && is_placeholder_pgs(s.tags.stat("NUMBER_OF_FRAMES"), s.tags.stat("NUMBER_OF_BYTES")),
                 title: clean_tag(&s.tags, tag(s.tags.language.clone()).as_deref()),
                 language: tag(s.tags.language),
                 forced: s.disposition.forced == 1,
                 width: s.width.filter(|w| *w > 0),
                 height: s.height.filter(|h| *h > 0),
+                codec,
             }),
             _ => {}
         }
@@ -908,7 +944,7 @@ pub(crate) fn validate_input_file_path(path: &Path, label: &str) -> Result<std::
 
 /// Like [`probe_external_subtitle`], formatted for the caller's label mode and UI language.
 pub fn probe_external_subtitle_with_ui(path: &Path, mode: TrackLabelMode, ui: UiLang) -> Result<ExternalSubtitleInfo, String> {
-    validate_input_file_path(path, "subtitle file")?;
+    let meta = validate_input_file_path(path, "subtitle file")?;
 
     let ext = path
         .extension()
@@ -955,6 +991,9 @@ pub fn probe_external_subtitle_with_ui(path: &Path, mode: TrackLabelMode, ui: Ui
         title,
         forced,
         supported: kind == SubtitleKind::Text || crate::subpic::supported(codec),
+        placeholder: codec == "hdmv_pgs_subtitle"
+            && (is_placeholder_pgs(None, Some(meta.len()))
+                || std::fs::read(path).is_ok_and(|sup| is_placeholder_pgs(Some(crate::pgs::display_set_count(&sup)), None))),
     })
 }
 
@@ -1188,6 +1227,22 @@ mod tests {
         assert_eq!(TrackLabelMode::from_setting("language"), TrackLabelMode::LanguageOnly);
         assert_eq!(TrackLabelMode::from_setting("smart"), TrackLabelMode::SmartMetadata);
         assert_eq!(TrackLabelMode::from_setting("bogus"), TrackLabelMode::SmartMetadata);
+    }
+
+    #[test]
+    fn pgs_placeholders_come_from_matroska_statistics_tags() {
+        let json = r#"{"streams": [
+            {"index": 0, "codec_name": "h264", "codec_type": "video", "width": 1920, "height": 1080},
+            {"index": 1, "codec_name": "hdmv_pgs_subtitle", "codec_type": "subtitle",
+             "tags": {"language": "eng", "NUMBER_OF_FRAMES-eng": "2", "NUMBER_OF_BYTES-eng": "2650"}},
+            {"index": 2, "codec_name": "hdmv_pgs_subtitle", "codec_type": "subtitle",
+             "tags": {"language": "ger", "NUMBER_OF_FRAMES": "1840", "NUMBER_OF_BYTES": "31457280"}},
+            {"index": 3, "codec_name": "hdmv_pgs_subtitle", "codec_type": "subtitle", "tags": {"language": "fre"}},
+            {"index": 4, "codec_name": "subrip", "codec_type": "subtitle", "tags": {"NUMBER_OF_FRAMES": "1"}}
+        ]}"#;
+        let i = parse_ffprobe_json(Path::new("x.mkv"), json).unwrap();
+        let flags: Vec<bool> = i.subtitles.iter().map(|s| s.placeholder).collect();
+        assert_eq!(flags, [true, false, false, false]);
     }
 
     #[test]

@@ -79,6 +79,7 @@ interface ExternalSubtitleEntry {
   title: string | null;
   forced: boolean;
   supported: boolean;
+  placeholder: boolean;
   enabled: boolean;
 }
 
@@ -352,6 +353,8 @@ function effChapters(t: Title): number[] {
 const enabledEmbeddedSubs = (t: Title) => t.meta.subtitles.filter((s) => t.subs.has(s.index) && s.supported);
 const enabledExternalSubs = (t: Title) => t.externalSubtitles.filter((e) => e.enabled && e.supported);
 const totalEnabledSubs = (t: Title) => enabledEmbeddedSubs(t).length + enabledExternalSubs(t).length;
+const placeholderBadge = (s: { placeholder: boolean }) =>
+  s.placeholder ? h("span", { class: "badge", title: tr("main.placeholderSubTitle") }, tr("main.placeholderSub")) : null;
 /** All subtitles of a title in disc order (embedded and external mixed). */
 const discSubs = (t: Title) => mixSubs(t.meta.subtitles, t.externalSubtitles, t.subKinds);
 /** Enabled subtitles in disc order with their engine source id (stream index, or base + position among enabled externals). */
@@ -606,7 +609,7 @@ async function addFiles(paths: string[]): Promise<Title[]> {
         id: nextId++,
         meta,
         audio: new Set(meta.audio.slice(0, MAX_AUDIO).map((a) => a.index)),
-        subs: new Set(meta.subtitles.filter((s) => s.supported).map((s) => s.index)),
+        subs: new Set(meta.subtitles.filter((s) => s.supported && !s.placeholder).map((s) => s.index)),
         label: cleanTitle(meta.fileName),
         chapters: sortedChapters.map((c) => c.startSecs),
         chapterNames: sortedChapters.map((c) => c.title ?? null),
@@ -2046,7 +2049,8 @@ async function attachExternalSubtitles(t: Title, paths: string[]) {
         title: info.title,
         forced: info.forced,
         supported: info.supported,
-        enabled: info.supported,
+        placeholder: info.placeholder,
+        enabled: info.supported && !info.placeholder,
       });
       added++;
       status(tr("main.extSubAdded", { name: fileBaseName(info.path) }));
@@ -2132,6 +2136,7 @@ function renderSubtitleTab(t: Title) {
         { class: "track-main" },
         h("span", { class: "track-lang" }, s.displayLabel),
         s.forced ? h("span", { class: "badge" }, "Forced") : null,
+        placeholderBadge(s),
       ),
       h("span", { class: "track-detail" }, `#${s.index} · ${s.codec}${s.supported ? "" : tr("main.nichtUnterstuetzt")}`),
     ),
@@ -2182,6 +2187,7 @@ function renderSubtitleTab(t: Title) {
           labelEl,
           h("span", { class: "badge" }, tr("main.extSubBadge")),
           forcedBadge,
+          placeholderBadge(ext),
         ),
         h(
           "div",
@@ -3424,6 +3430,7 @@ async function restoreExternalSubtitles(
         title: ext.title,
         forced: ext.forced,
         supported: info.supported,
+        placeholder: info.placeholder,
         enabled: info.supported ? ext.enabled : false,
       });
     } catch (e) {

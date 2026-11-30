@@ -1350,6 +1350,8 @@
  "main.extSubLangTitle": "ISO-Sprachcode (z.B. deu, eng, fre)",
  "main.extSubTitlePlaceholder": "Titel / Zusatz (optional)",
  "main.extSubForced": "Forced",
+ "main.placeholderSub": "Leer",
+ "main.placeholderSubTitle": "Platzhalterspur (höchstens 2 Untertitelbilder oder unter 10 KB), wird nicht automatisch ausgewählt",
  "main.extSubRemove": "Externen Untertitel entfernen",
  "main.extSubAdded": "Externer Untertitel hinzugefügt: {name}",
  "main.extSubAlreadyAdded": "Externer Untertitel ist bereits angehängt: {name}",

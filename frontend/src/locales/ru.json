@@ -1350,6 +1350,8 @@
  "main.extSubLangTitle": "Код языка ISO (напр. rus, eng, deu)",
  "main.extSubTitlePlaceholder": "Название / тег (необяз.)",
  "main.extSubForced": "Принуд.",
+ "main.placeholderSub": "Пустая",
+ "main.placeholderSubTitle": "Дорожка-заглушка (не более 2 изображений субтитров или меньше 10 КБ), не выбирается автоматически",
  "main.extSubRemove": "Удалить внешние субтитры",
  "main.extSubAdded": "Добавлены внешние субтитры: {name}",
  "main.extSubAlreadyAdded": "Внешние субтитры уже добавлены: {name}",

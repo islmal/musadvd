@@ -118,6 +118,8 @@ export interface SubtitleTrack {
   title: string | null;
   forced: boolean;
   supported: boolean;
+  /** Regional placeholder PGS track (blank, at most 2 pictures or under 10 KB): never auto-selected. */
+  placeholder: boolean;
 }
 
 export interface ExternalSubtitle {
@@ -137,6 +139,8 @@ export interface ExternalSubtitleInfo {
   title: string | null;
   forced: boolean;
   supported: boolean;
+  /** Regional placeholder PGS track (blank, at most 2 pictures or under 10 KB): never auto-selected. */
+  placeholder: boolean;
 }
 
 export interface ImportedChapter {

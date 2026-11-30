@@ -246,6 +246,8 @@ struct SubtitleTrack {
     title: Option<String>,
     forced: bool,
     supported: bool,
+    /// Regional placeholder PGS track: flagged and not ticked automatically.
+    placeholder: bool,
 }
 
 #[derive(Serialize)]
@@ -399,6 +401,7 @@ async fn probe_file(state: State<'_, AppState>, path: String) -> Result<VideoMet
                 title: s.title.clone(),
                 forced: s.forced,
                 supported: s.kind == SubtitleKind::Text || musadvd::subpic::supported(&s.codec),
+                placeholder: s.placeholder,
             })
             .collect(),
         has_source_chapters: !info.chapters.is_empty(),

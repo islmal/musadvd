@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Placeholder subtitle tracks**: PGS tracks that a Blu-ray only carries as regional placeholders (at most 2 pictures or under 10 KB, read from MKV statistics tags or counted in external `.sup` files) are marked "Empty" and no longer selected automatically; they can still be ticked by hand.
+
 ## [1.7.0] - 2026-11-30
 
 ### Fixed
