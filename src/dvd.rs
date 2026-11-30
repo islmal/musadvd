@@ -1345,12 +1345,6 @@ async fn encode_title(p: EncodeTitleParams<'_>) -> Result<(TitleReport, Option<&
         None => None,
     };
     let audio: Vec<_> = t.audio.iter().map(|&a| &t.info.audio[a]).collect();
-    let audio_filters = if t.loudnorm {
-        let tracks: Vec<_> = audio.iter().map(|a| Some(*a)).collect();
-        encoder::measure_loudnorm(tools, &t.info, &tracks).await?
-    } else {
-        Vec::new()
-    };
     let job = EncodeJob {
         info: &t.info,
         audio,
@@ -1368,7 +1362,8 @@ async fn encode_title(p: EncodeTitleParams<'_>) -> Result<(TitleReport, Option<&
         audio_modes: t.audio_modes.clone(),
         ac3_kbps: t.ac3_kbps,
         video: t.video,
-        audio_filters,
+        // Filled by the encoder when `t.loudnorm` (measured inside the 2-pass analysis run).
+        audio_filters: Vec::new(),
         copy_video,
         subtitle_style: t.subtitle_style.clone(),
     };
@@ -1378,7 +1373,7 @@ async fn encode_title(p: EncodeTitleParams<'_>) -> Result<(TitleReport, Option<&
     let mut frames_seen = 0.0f64;
     let logs = match sink {
         Some(sink) => {
-            encoder::run_encode_with_external_to_sink(tools, &job, &t.external_subtitles, &t.sub_stream_ids(), sink, |phase, p| {
+            encoder::run_encode_with_external_to_sink(tools, &job, &t.external_subtitles, &t.sub_stream_ids(), t.loudnorm, sink, |phase, p| {
                 let (fraction, base) = match phase {
                     EncodePhase::Single => (0.98 * p.fraction, 0.0),
                     EncodePhase::Analysis => (0.49 * p.fraction, 0.0),
@@ -1390,7 +1385,7 @@ async fn encode_title(p: EncodeTitleParams<'_>) -> Result<(TitleReport, Option<&
             .await?
         }
         None => {
-            encoder::run_encode_with_external(tools, &job, &t.external_subtitles, &t.sub_stream_ids(), |phase, p| {
+            encoder::run_encode_with_external(tools, &job, &t.external_subtitles, &t.sub_stream_ids(), t.loudnorm, |phase, p| {
                 let (fraction, base) = match phase {
                     EncodePhase::Single => (0.98 * p.fraction, 0.0),
                     EncodePhase::Analysis => (0.49 * p.fraction, 0.0),
@@ -1608,9 +1603,29 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
     // 1. Probe and select streams ------------------------------------------------------------
     log(Event::Phase(BuildPhase::Probe));
     let mut titles: Vec<TitlePlan> = Vec::new();
-    for (i, input) in opts.inputs.iter().enumerate() {
+    // Probe all inputs concurrently (bounded by CPUs), collected by index so the error of the
+    // first failing input in order is the one reported; dropping the JoinSet on cancel aborts them.
+    let probed = cancellable(cancel, async {
+        let sem = Arc::new(tokio::sync::Semaphore::new(available_cpus().max(1)));
+        let mut set = tokio::task::JoinSet::new();
+        for (i, input) in opts.inputs.iter().enumerate() {
+            let (sem, ffprobe, input) = (sem.clone(), tools.ffprobe.clone(), input.clone());
+            set.spawn(async move {
+                let _permit = sem.acquire_owned().await.expect("semaphore is never closed");
+                (i, probe::probe(&ffprobe, &input).await)
+            });
+        }
+        let mut results: Vec<Option<_>> = opts.inputs.iter().map(|_| None).collect();
+        while let Some(joined) = set.join_next().await {
+            let (i, r) = joined.map_err(|e| BuildError::Internal(format!("probe task failed: {e}")))?;
+            results[i] = Some(r);
+        }
+        Ok::<_, BuildError>(results)
+    })
+    .await?;
+    for (i, (input, probed)) in opts.inputs.iter().zip(probed).enumerate() {
         log(Event::Step(tf!(opts.ui_lang, "analyzing", path = input.display())));
-        let mut info = cancellable(cancel, probe::probe(&tools.ffprobe, input)).await?;
+        let mut info = probed.expect("every input was probed")?;
         let sel = opts.selections.get(i).cloned().unwrap_or_default();
         let label = sel.label.clone().filter(|l| !l.trim().is_empty()).unwrap_or_else(|| {
             input.file_stem().map_or_else(|| format!("Title {}", i + 1), |s| s.to_string_lossy().into_owned())
@@ -1812,13 +1827,22 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
         }
         if !thumbs.is_empty() {
             log(Event::Step(tf!(opts.ui_lang, "thumbnails", n = thumbs.len(), jobs = cpu_jobs)));
-            let jobs: Vec<Job<()>> = thumbs
-                .iter()
-                .map(|(i, _, at, path)| {
-                    let (tools, input, at, path) =
-                        (tools.clone(), titles[*i].info.path.clone(), *at + titles[*i].info.trim_start(), path.clone());
+            // One ffmpeg per source file (and 32 thumbnails at most, to bound open inputs) instead of
+            // one per thumbnail; `thumbs` is grouped by title already.
+            let mut groups: Vec<(usize, Vec<(f64, PathBuf)>)> = Vec::new();
+            for (i, _, at, path) in &thumbs {
+                let at = *at + titles[*i].info.trim_start();
+                match groups.last_mut() {
+                    Some((gi, outs)) if gi == i && outs.len() < 32 => outs.push((at, path.clone())),
+                    _ => groups.push((*i, vec![(at, path.clone())])),
+                }
+            }
+            let jobs: Vec<Job<()>> = groups
+                .into_iter()
+                .map(|(i, outs)| {
+                    let (tools, input) = (tools.clone(), titles[i].info.path.clone());
                     job(move |_| async move {
-                        tools.ffmpeg(&encoder::thumbnail_args(&input, at, &path), 0.0, |_| {}).await?;
+                        tools.ffmpeg(&encoder::thumbnails_args(&input, &outs), 0.0, |_| {}).await?;
                         Ok(())
                     })
                 })

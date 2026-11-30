@@ -2203,11 +2203,16 @@ fn render_custom_page(p: RenderCustomPageParams<'_>) -> Result<PageOutput, Layou
                 text_cov = Some(rotate_coverage(cov, e.rotation, pa, (x, y)));
             }
             Content::Image { src, fit, crop } => {
-                let mut src_img = image::open(src).map_err(|err| io(Path::new(src), &err))?.to_rgba8();
-                if let Some(c) = crop {
-                    src_img = crop_normalized(&src_img, c);
-                }
-                let fitted = fit_image(&src_img, w, h, *fit, pa, false);
+                let decoded = menu::open_rgba_cached(Path::new(src)).map_err(|err| io(Path::new(src), &err))?;
+                let cropped;
+                let src_img: &RgbaImage = match crop {
+                    Some(c) => {
+                        cropped = crop_normalized(&decoded.0, c);
+                        &cropped
+                    }
+                    None => &decoded.0,
+                };
+                let fitted = fit_image(src_img, w, h, *fit, pa, false);
                 let (img, rx, ry) = rotate_rgba(fitted, e.rotation, pa, (x, y));
                 let (rw, rh) = img.dimensions();
                 if indicator {

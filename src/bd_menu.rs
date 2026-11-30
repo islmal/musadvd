@@ -554,6 +554,8 @@ const ALPHA_STEPS: u32 = 16;
 
 struct Palette {
     entries: Vec<[u8; 4]>,
+    /// Colour -> 1-based palette index, kept in sync with `entries` (avoids a linear scan per pixel).
+    lookup: std::collections::HashMap<[u8; 4], u8>,
     /// Alpha levels (`ALPHA_STEPS`, or fewer to shrink the display set).
     steps: u32,
 }
@@ -566,11 +568,13 @@ impl Palette {
         }
         let a = ((px[3] as u32 * self.steps + 127) / 255).max(1) * 255 / self.steps;
         let key = [px[0], px[1], px[2], a as u8];
-        match self.entries.iter().position(|e| *e == key) {
-            Some(i) => Some(i as u8 + 1),
+        match self.lookup.get(&key) {
+            Some(&i) => Some(i),
             None if self.entries.len() < 255 => {
                 self.entries.push(key);
-                Some(self.entries.len() as u8)
+                let i = self.entries.len() as u8;
+                self.lookup.insert(key, i);
+                Some(i)
             }
             None => None,
         }
@@ -663,14 +667,15 @@ struct IgSet {
 /// Palette-indexes and run-length encodes the button pictures: `steps` alpha levels, `crop` cuts every
 /// object to its non-transparent bounding box.
 fn ig_set(pending: &[Pending], steps: u32, crop: bool, menu_name: &str) -> Result<IgSet, LayoutError> {
-    let mut pal = Palette { entries: Vec::new(), steps };
+    let mut pal = Palette { entries: Vec::new(), lookup: Default::default(), steps };
     let mut objects = Vec::new();
     let mut rects = Vec::new();
     let mut budget = 0u64;
     for (i, p) in pending.iter().enumerate() {
-        let (mut rect, mut pics) = (p.rect, [p.selected.clone(), p.activated.clone()]);
+        let mut rect = p.rect;
+        let mut pics = [std::borrow::Cow::Borrowed(&p.selected), std::borrow::Cow::Borrowed(&p.activated)];
         if let Some((x, y, w, h)) = crop.then(|| opaque_bounds(&p.selected, &p.activated)).flatten() {
-            pics = pics.map(|img| imageops::crop_imm(&img, x, y, w, h).to_image());
+            pics = pics.map(|img| std::borrow::Cow::Owned(imageops::crop_imm(&*img, x, y, w, h).to_image()));
             rect = Rect { x0: rect.x0 + x, y0: rect.y0 + y, x1: rect.x0 + x + w, y1: rect.y0 + y + h };
         }
         let (w, h) = (rect.x1 - rect.x0, rect.y1 - rect.y0);
@@ -1036,9 +1041,11 @@ pub fn render_pages(
     out_dir: &Path,
     default_secs: f64,
 ) -> Result<Vec<BdPage>, LayoutError> {
-    layout
+    use rayon::prelude::*;
+    // Pages are independent; collect every result first, then fail on the lowest-index error like the serial loop did.
+    let pages: Vec<Result<BdPage, LayoutError>> = layout
         .menus
-        .iter()
+        .par_iter()
         .enumerate()
         .map(|(i, menu)| {
             let d = Draw { layout, menu, titles, frame, intro: has_intro(layout, menu) };
@@ -1059,13 +1066,27 @@ pub fn render_pages(
             page.warnings = page.warnings.into_iter().map(|w| format!("Menu '{}': {w}", menu.name)).collect();
             Ok(page)
         })
-        .collect()
+        .collect();
+    pages.into_iter().collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::layout::{Background, Canvas, Element, ElementKey, Highlight, NavOverride};
+
+    #[test]
+    fn palette_indices_follow_first_use_order() {
+        let mut p = Palette { entries: Vec::new(), lookup: Default::default(), steps: 16 };
+        let seq = [[1, 2, 3, 255], [9, 9, 9, 0], [4, 5, 6, 255], [1, 2, 3, 255], [4, 5, 6, 255], [7, 8, 9, 255]];
+        let got: Vec<_> = seq.iter().map(|&px| p.index(px)).collect();
+        assert_eq!(got, [Some(1), Some(0), Some(2), Some(1), Some(2), Some(3)]);
+        for n in 0..300u32 {
+            p.index([(n >> 8) as u8, n as u8, 77, 255]);
+        }
+        assert_eq!(p.entries.len(), 255);
+        assert_eq!(p.index([250, 250, 250, 255]), None);
+    }
 
     fn title(chapters: usize) -> LayoutTitle {
         LayoutTitle {

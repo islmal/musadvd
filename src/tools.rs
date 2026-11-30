@@ -908,15 +908,37 @@ pub async fn common_hwaccel<'a>(
     mode: HwAccelMode,
     cache: &mut std::collections::HashMap<std::path::PathBuf, Option<&'static str>>,
 ) -> Option<&'static str> {
+    let paths: Vec<&Path> = paths.into_iter().collect();
+    // Each probe can take up to 30 s per candidate, so run the uncached unique paths side by
+    // side; the semaphore keeps a big menu page from spawning dozens of ffmpegs at once.
+    let mut missing: Vec<std::path::PathBuf> = Vec::new();
+    for &p in &paths {
+        if !cache.contains_key(p) && !missing.iter().any(|m| m == p) {
+            missing.push(p.to_path_buf());
+        }
+    }
+    if !missing.is_empty() {
+        let slots = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 4);
+        let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(slots));
+        let mut set = tokio::task::JoinSet::new();
+        for path in missing {
+            let (tools, gate) = (tools.clone(), gate.clone());
+            set.spawn(async move {
+                let _permit = gate.acquire_owned().await.ok();
+                let hw = tools.probe_hwaccel(&path, mode).await;
+                (path, hw)
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            // A panicked probe just stays uncached and is treated as CPU decode below.
+            if let Ok((path, hw)) = res {
+                cache.insert(path, hw);
+            }
+        }
+    }
     let mut common: Option<Option<&'static str>> = None;
     for path in paths {
-        let hw = if let Some(&cached) = cache.get(path) {
-            cached
-        } else {
-            let probed = tools.probe_hwaccel(path, mode).await;
-            cache.insert(path.to_path_buf(), probed);
-            probed
-        };
+        let hw = cache.get(path).copied().flatten();
         match common {
             None => common = Some(hw),
             Some(prev) if prev == hw => {}
@@ -1245,5 +1267,20 @@ mod tests {
         assert!(!rt.block_on(tools.probe_gpu_scale(&input, "d3d11va")));
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn common_hwaccel_uses_cache_and_fills_missing() {
+        let tools = Toolchain { ffmpeg: "missing-ffmpeg".into(), ffprobe: "missing-ffprobe".into(), priority: ProcessPriority::Normal, notes: Vec::new() };
+        let (a, b) = (Path::new("a.mp4"), Path::new("b.mp4"));
+        let mut cache = std::collections::HashMap::new();
+        cache.insert(a.to_path_buf(), Some("cuda"));
+        cache.insert(b.to_path_buf(), Some("cuda"));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        assert_eq!(rt.block_on(common_hwaccel(&tools, [a, b, a], HwAccelMode::Amd, &mut cache)), Some("cuda"));
+        // An uncached path is probed (fails without ffmpeg), cached, and breaks agreement.
+        let c = Path::new("c.mp4");
+        assert_eq!(rt.block_on(common_hwaccel(&tools, [a, c], HwAccelMode::Amd, &mut cache)), None);
+        assert_eq!(cache.get(c), Some(&None));
     }
 }

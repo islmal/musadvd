@@ -827,9 +827,29 @@ pub async fn build_bd(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send)) 
     // 1. Probe and select streams ------------------------------------------------------------
     log(Event::Phase(BuildPhase::Probe));
     let mut titles: Vec<BdTitle> = Vec::new();
-    for (i, input) in opts.inputs.iter().enumerate() {
+    // Probe all inputs concurrently (bounded by CPUs), collected by index so the error of the
+    // first failing input in order is the one reported; dropping the JoinSet on cancel aborts them.
+    let probed = cancellable(cancel, async {
+        let sem = Arc::new(tokio::sync::Semaphore::new(available_cpus().max(1)));
+        let mut set = tokio::task::JoinSet::new();
+        for (i, input) in opts.inputs.iter().enumerate() {
+            let (sem, ffprobe, input) = (sem.clone(), tools.ffprobe.clone(), input.clone());
+            set.spawn(async move {
+                let _permit = sem.acquire_owned().await.expect("semaphore is never closed");
+                (i, probe::probe(&ffprobe, &input).await)
+            });
+        }
+        let mut results: Vec<Option<_>> = opts.inputs.iter().map(|_| None).collect();
+        while let Some(joined) = set.join_next().await {
+            let (i, r) = joined.map_err(|e| BuildError::Internal(format!("probe task failed: {e}")))?;
+            results[i] = Some(r);
+        }
+        Ok::<_, BuildError>(results)
+    })
+    .await?;
+    for (i, (input, probed)) in opts.inputs.iter().zip(probed).enumerate() {
         log(Event::Step(tf!(opts.ui_lang, "analyzing", path = input.display())));
-        let mut info = cancellable(cancel, probe::probe(&tools.ffprobe, input)).await?;
+        let mut info = probed.expect("every input was probed")?;
         if info.video.is_none() {
             return Err(BuildError::Internal(format!("{}: contains no video stream", input.display())));
         }

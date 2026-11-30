@@ -10,7 +10,7 @@
 //!   their `*_overlay.gif` mask, else the bitmap's alpha, else the full rectangle.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::fmt;
 use std::fs::File;
 use std::io::BufWriter;
@@ -102,6 +102,26 @@ impl IndexedImage {
 
     fn set(&mut self, x: u32, y: u32, v: u8) {
         self.pixels[(y * self.width + x) as usize] = v;
+    }
+
+    /// Resets every pixel outside the union of `rects` to the background index.
+    fn clear_outside(&mut self, rects: &[author::Rect]) {
+        let mut keep = vec![false; self.pixels.len()];
+        let w = self.width as usize;
+        for r in rects {
+            for y in r.y0.min(self.height)..r.y1.min(self.height) {
+                let row = y as usize * w;
+                let (x0, x1) = (r.x0.min(self.width) as usize, r.x1.min(self.width) as usize);
+                if x0 < x1 {
+                    keep[row + x0..row + x1].fill(true);
+                }
+            }
+        }
+        for (p, k) in self.pixels.iter_mut().zip(keep) {
+            if !k {
+                *p = IDX_BACKGROUND;
+            }
+        }
     }
 
     /// Writes an 8-bit palette PNG (PLTE + tRNS) as spumux expects.
@@ -926,14 +946,59 @@ pub fn resolve_resource(template_dir: &Path, value: &str) -> Option<PathBuf> {
     Some(candidate)
 }
 
+/// Decoded/fitted images shared by all (parallel) page renders: every page of a menu repeats the same
+/// background, button bitmaps and icons. Keyed by file identity (path + mtime + len) so an edited file
+/// is re-read in a long-lived GUI process. Bounded: results over 8 MiB are not kept and the map is
+/// dropped at 64 entries, so the worst case is about 0.5 GiB.
+type ImageKey = (PathBuf, Option<std::time::SystemTime>, u64, u32, u32, u8);
+type Fitted = Arc<(RgbaImage, u32, u32)>;
+
+fn image_cache() -> &'static Mutex<HashMap<ImageKey, Fitted>> {
+    static CACHE: OnceLock<Mutex<HashMap<ImageKey, Fitted>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn cached_image(
+    path: &Path,
+    (w, h, mode): (u32, u32, u8),
+    make: impl FnOnce() -> image::ImageResult<(RgbaImage, u32, u32)>,
+) -> image::ImageResult<Fitted> {
+    // No stat (missing file): skip the cache and let `make` report the error.
+    let key = std::fs::metadata(path).ok().map(|m| (path.to_path_buf(), m.modified().ok(), m.len(), w, h, mode));
+    if let Some(hit) = key.as_ref().and_then(|k| image_cache().lock().unwrap_or_else(|e| e.into_inner()).get(k).cloned()) {
+        return Ok(hit);
+    }
+    // Decode outside the lock; a concurrent duplicate decode is harmless.
+    let value = Arc::new(make()?);
+    if let Some(k) = key.filter(|_| value.0.as_raw().len() <= 8 << 20) {
+        let mut map = image_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= 64 {
+            map.clear();
+        }
+        map.insert(k, value.clone());
+    }
+    Ok(value)
+}
+
+/// Decodes `path` to RGBA (cached, see [`cached_image`]); the pair's offsets are unused (0, 0).
+pub(crate) fn open_rgba_cached(path: &Path) -> image::ImageResult<Fitted> {
+    cached_image(path, (0, 0, 0), || image::open(path).map(|i| (i.to_rgba8(), 0, 0)))
+}
+
 /// Loads an image and fits it into `w`x`h` (`stretch` or `letterbox`).
 /// Returns the image plus its offset inside the box.
 fn load_fitted(path: &Path, w: u32, h: u32, padding: &str) -> Result<(RgbaImage, u32, u32), MenuError> {
+    let letterbox = padding.eq_ignore_ascii_case("letterbox");
+    let hit = cached_image(path, (w, h, 1 + letterbox as u8), || load_fitted_uncached(path, w, h, letterbox))?;
+    Ok((hit.0.clone(), hit.1, hit.2))
+}
+
+fn load_fitted_uncached(path: &Path, w: u32, h: u32, letterbox: bool) -> image::ImageResult<(RgbaImage, u32, u32)> {
     let img = image::open(path)?.to_rgba8();
     if w == 0 || h == 0 {
         return Ok((RgbaImage::new(0, 0), 0, 0));
     }
-    if padding.eq_ignore_ascii_case("letterbox") {
+    if letterbox {
         let f = (w as f64 / img.width() as f64).min(h as f64 / img.height() as f64);
         let nw = ((img.width() as f64 * f).round() as u32).clamp(1, w);
         let nh = ((img.height() as f64 * f).round() as u32).clamp(1, h);
@@ -1122,7 +1187,14 @@ pub fn render_page(
             continue;
         }
         // Intro: the graphic is drawn a second time, unfaded, alone on a transparent page.
-        let mut scratch = opts.intro.then(|| RgbaImage::new(pw, ph));
+        // Bitmap/video content stays inside the graphic's rect, so its scratch covers only that rect
+        // (`scratch_origin` = its page position); text may overflow or cast shadows, so it keeps a page-sized one.
+        let own_rect = matches!(g.gfx_type.to_ascii_uppercase().as_str(), "GT_VIDEO" | "GT_BITMAP");
+        let scratch_origin = if own_rect { (g.x.clamp(0, pw as i32) as u32, g.y.clamp(0, ph as i32) as u32) } else { (0, 0) };
+        let mut scratch = opts.intro.then(|| {
+            let (w, h) = if own_rect { (g.width, g.height) } else { (pw, ph) };
+            RgbaImage::new(w.min(pw - scratch_origin.0), h.min(ph - scratch_origin.1))
+        });
         macro_rules! paint {
             ($f:expr) => {{
                 let f = $f;
@@ -1168,7 +1240,10 @@ pub fn render_page(
                 match load_fitted(path, g.width, g.height, &g.padding) {
                     Ok((img, ox, oy)) => {
                         let (x, y) = (g.x as i64 + ox as i64, g.y as i64 + oy as i64);
-                        paint!(|d: &mut RgbaImage, a: u8| blit(d, &img, x, y, a));
+                        blit(layer(&mut bg, &mut fg), &img, x, y, g.alpha);
+                        if let Some(sc) = scratch.as_mut() {
+                            blit(sc, &img, x - scratch_origin.0 as i64, y - scratch_origin.1 as i64, 255);
+                        }
                     }
                     Err(e) => warnings.push(format!("{}: {e}", path.display())),
                 }
@@ -1181,7 +1256,10 @@ pub fn render_page(
                 match load_fitted(&path, g.width, g.height, &g.padding) {
                     Ok((img, ox, oy)) => {
                         let (x, y) = (g.x as i64 + ox as i64, g.y as i64 + oy as i64);
-                        paint!(|d: &mut RgbaImage, a: u8| blit(d, &img, x, y, a));
+                        blit(layer(&mut bg, &mut fg), &img, x, y, g.alpha);
+                        if let Some(sc) = scratch.as_mut() {
+                            blit(sc, &img, x - scratch_origin.0 as i64, y - scratch_origin.1 as i64, 255);
+                        }
                         if let Some(o) = owner {
                             button_bitmap.insert(o, (img, x, y));
                         }
@@ -1235,7 +1313,7 @@ pub fn render_page(
             }
             _ => {}
         }
-        if let Some(sprite) = scratch.and_then(|sc| intro_sprite(&sc, g, (sx, sy))) {
+        if let Some(sprite) = scratch.and_then(|sc| intro_sprite(&sc, scratch_origin, g, (sx, sy))) {
             sprites.push(sprite);
         }
     }
@@ -1368,15 +1446,9 @@ pub fn render_page(
     // mask matches the (even-aligned) rectangles exactly.
     let mut highlight = highlight;
     let mut select = select;
-    for img in [&mut highlight, &mut select] {
-        for y in 0..img.height {
-            for x in 0..img.width {
-                if !buttons.iter().any(|b| b.rect.contains(x, y)) {
-                    img.set(x, y, IDX_BACKGROUND);
-                }
-            }
-        }
-    }
+    let rects: Vec<author::Rect> = buttons.iter().map(|b| b.rect).collect();
+    highlight.clear_outside(&rects);
+    select.clear_outside(&rects);
 
     let intro = page_intro(sprites, video_slots.len(), page, opts.tv);
     Ok(RenderedPage { background, foreground, video_slots, highlight, select, intro, fill: [fill[0], fill[1], fill[2]], warnings })
@@ -1385,7 +1457,7 @@ pub fn render_page(
 /// The graphic drawn alone on `scratch` (page size) as a sprite on the output frame: cropped to its
 /// pixels, scaled by `scale`, with the intro keys of `g` (the box it is cropped to stands in for the
 /// graphic's own, so a zoom about the block corner still lands right). `None` if nothing was drawn.
-fn intro_sprite(scratch: &RgbaImage, g: &Graphic, (sx, sy): (f64, f64)) -> Option<Sprite> {
+fn intro_sprite(scratch: &RgbaImage, origin: (u32, u32), g: &Graphic, (sx, sy): (f64, f64)) -> Option<Sprite> {
     let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
     for (x, y, p) in scratch.enumerate_pixels() {
         if p[3] > 0 {
@@ -1396,8 +1468,10 @@ fn intro_sprite(scratch: &RgbaImage, g: &Graphic, (sx, sy): (f64, f64)) -> Optio
         return None;
     }
     let (w, h) = (x1 - x0, y1 - y0);
-    let (fw, fh) = (((w as f64 * sx).round() as u32).max(1), ((h as f64 * sy).round() as u32).max(1));
     let crop = imageops::crop_imm(scratch, x0, y0, w, h).to_image();
+    // Back to page coordinates (the scratch may cover only the graphic's rect).
+    let (x0, y0) = (x0 + origin.0, y0 + origin.1);
+    let (fw, fh) = (((w as f64 * sx).round() as u32).max(1), ((h as f64 * sy).round() as u32).max(1));
     let pixels = if (fw, fh) == (w, h) { crop } else { imageops::resize(&crop, fw, fh, FilterType::Lanczos3) };
     let page_box = (x0 as f64, y0 as f64, w as f64, h as f64);
     let map = |x: f64, y: f64, w: f64, h: f64| (x * sx, y * sy, w * sx, h * sy);
@@ -1733,6 +1807,25 @@ fn build_script(menu_vobs: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clear_outside_matches_per_pixel_contains() {
+        let rect = |x0, y0, x1, y1| author::Rect { x0, y0, x1, y1 };
+        // overlapping, partly off-image and empty rects
+        let rects = [rect(1, 1, 4, 3), rect(3, 2, 7, 5), rect(5, 0, 20, 2), rect(2, 2, 2, 6), rect(6, 4, 3, 4)];
+        let mut fast = IndexedImage::new(8, 6, DEFAULT_SELECTION);
+        fast.pixels.fill(IDX_EMPHASIS1);
+        let mut slow = fast.clone();
+        fast.clear_outside(&rects);
+        for y in 0..slow.height {
+            for x in 0..slow.width {
+                if !rects.iter().any(|r| r.contains(x, y)) {
+                    slow.set(x, y, IDX_BACKGROUND);
+                }
+            }
+        }
+        assert_eq!(fast.pixels, slow.pixels);
+    }
 
     #[test]
     fn indexed_png_roundtrip() {
