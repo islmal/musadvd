@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Black chapter thumbnails**: a clip that would start at an episode's very first frame starts 10 % into the episode, past the black frame and the shared opening.
 - **Custom and Blu-ray motion menus**: the build gets the same motion decision as the size estimate (the template switch is hidden for them).
 - Flaky Linux CI test: fake tool scripts are executed only once the kernel no longer reports them busy.
+- Cancelling a build stops its loudness-measuring ffmpeg runs; chapter thumbnails no longer start a multi-threaded decoder per frame (memory on long 4K titles).
+- A wrong disc fails right away instead of first writing a full disc image.
 
 ### Changed
 
@@ -25,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- Builds check the free disk space before encoding (twice the disc size when titles are kept as separate files until authoring).
 - Titles merged into few titlesets are encoded in parallel (one job per title) instead of one after another per titleset.
 - 2-pass encodes measure loudness inside the analysis pass (one full decode less per title).
 - Inputs are probed concurrently; DTS-HD MA bit rates are measured only for tracks a build uses; GPU decode and GPU scaling probes are reused per source format.
