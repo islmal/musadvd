@@ -43,6 +43,8 @@ const ANCHOR: u32 = 256;
 const PARTITION_START: u32 = 257;
 /// Longest extent a UDF short_ad can describe (30-bit length, sector aligned).
 pub(crate) const MAX_EXTENT: u64 = (1 << 30) - SECTOR;
+/// Most short_ads one File Entry block holds (176-byte header, 8 bytes each).
+const MAX_FE_EXTENTS: usize = (SECTOR as usize - 176) / 8;
 
 #[derive(Debug)]
 pub enum ImageError {
@@ -338,7 +340,7 @@ pub fn plan_image_with_file_padding(
 }
 
 /// Encoded UDF file name: compression id 8 (one byte per character) or 16 (UTF-16BE).
-fn fid_name(name: &str) -> Vec<u8> {
+pub(crate) fn fid_name(name: &str) -> Vec<u8> {
     if name.chars().all(|c| (c as u32) < 256) {
         std::iter::once(8).chain(name.chars().map(|c| c as u8)).collect()
     } else {
@@ -397,6 +399,10 @@ fn build_nodes(entries: &[TreeEntry]) -> Result<NodeTree, ImageError> {
         }
         if !e.dir {
             let size = e.data.as_ref().map_or(e.size, |d| d.len() as u64);
+            // Checked here so `file_entry` never has to fail halfway through writing the image.
+            if extents(0, size).len() > MAX_FE_EXTENTS {
+                return Err(invalid(format!("{} is too large", e.path)));
+            }
             nodes[cur].file = Some(files.len());
             files_node.push(cur);
             files.push(ImageFile {
@@ -691,7 +697,7 @@ pub fn plan_tree(label: &str, entries: &[TreeEntry], opts: &TreeOptions) -> Resu
     // one FE per file, then the file data.
     let mut block = 2u32;
     for &n in &dir_nodes {
-        let bytes = 40 + nodes[n].children.iter().map(|&c| fid_len(&nodes[c].name) as u64).sum::<u64>();
+        let bytes = 40 + nodes[n].children.iter().map(|&c| fid_len(Some(&nodes[c].name)) as u64).sum::<u64>();
         nodes[n].fe = block;
         nodes[n].dir_bytes = bytes;
         nodes[n].data = block + 1;
@@ -929,16 +935,17 @@ fn iso_record_flags(lba: u32, size: u32, flags: u8, name: &[u8], ts: &Timestamp)
     r
 }
 
-/// Length of a UDF File Identifier Descriptor for `name` (padded to 4).
-fn fid_len(name: &str) -> usize {
-    (38 + fid_name(name).len()).div_ceil(4) * 4
+/// Length of a UDF File Identifier Descriptor for `name` (padded to 4); `None` = the parent entry.
+pub(crate) fn fid_len(name: Option<&str>) -> usize {
+    (38 + name.map_or(0, |n| fid_name(n).len())).div_ceil(4) * 4
 }
 
-/// UDF File Identifier Descriptor. `parent` = the parent entry (no name).
-fn fid(name: Option<&str>, dir: bool, icb_block: u32, unique: u32, tag_block: u32) -> Vec<u8> {
+/// UDF File Identifier Descriptor. `None` = the parent entry (no name). `partition` is the ICB's
+/// partition reference, `version` the descriptor tag version (2 = UDF 1.02, 3 = UDF 2.50).
+pub(crate) fn fid(name: Option<&str>, dir: bool, icb_block: u32, partition: u16, unique: u32, tag_block: u32, version: u16) -> Vec<u8> {
     let enc = name.map(fid_name).unwrap_or_default();
     let l_fi = enc.len();
-    let len = (38 + l_fi).div_ceil(4) * 4;
+    let len = fid_len(name);
     let mut d = vec![0u8; len];
     put16(&mut d, 16, 1); // file version
     d[18] = (if dir { 0x02 } else { 0 }) | (if name.is_none() { 0x08 } else { 0 });
@@ -946,11 +953,11 @@ fn fid(name: Option<&str>, dir: bool, icb_block: u32, unique: u32, tag_block: u3
     // ICB long_ad: length, location (block, partition 0), implementation use (unique id).
     put32(&mut d, 20, SECTOR as u32);
     put32(&mut d, 24, icb_block);
-    put16(&mut d, 28, 0);
+    put16(&mut d, 28, partition);
     put32(&mut d, 32, unique);
     put16(&mut d, 36, 0); // L_IU
     d[38..38 + l_fi].copy_from_slice(&enc);
-    tag(&mut d, 257, tag_block, len);
+    tag_v(&mut d, 257, tag_block, len, version);
     d
 }
 
@@ -1301,12 +1308,12 @@ pub fn write_to<W: Write>(
     for &dir in plan.order.iter().filter(|&&n| plan.nodes[n].dir) {
         let node = &plan.nodes[dir];
         let parent = &plan.nodes[node.parent];
-        let mut stream = fid(None, true, parent.fe, parent.unique, node.data);
+        let mut stream = fid(None, true, parent.fe, 0, parent.unique, node.data, 2);
         for &c in &node.children {
             let child = &plan.nodes[c];
             // Tag location: the block where the descriptor starts.
             let block = node.data + (stream.len() as u64 / SECTOR) as u32;
-            stream.extend(fid(Some(&child.name), child.dir, child.fe, child.unique, block));
+            stream.extend(fid(Some(&child.name), child.dir, child.fe, 0, child.unique, block, 2));
         }
         debug_assert_eq!(stream.len() as u64, node.dir_bytes);
         let links = 1 + node.children.iter().filter(|&&c| plan.nodes[c].dir).count() as u16;
@@ -1404,7 +1411,7 @@ mod tests {
         assert_eq!(&b[1..7], b"MY_DVD");
         assert_eq!(b[31], 7);
         assert_eq!(iso_record_len(b"VIDEO_TS.IFO;1"), 48);
-        assert_eq!(fid_len("VIDEO_TS.IFO"), 52);
+        assert_eq!(fid_len(Some("VIDEO_TS.IFO")), 52);
     }
 
     #[test]
@@ -1577,6 +1584,8 @@ mod tree_tests {
         let dup = [memfile("a/b", b"1"), memfile("a", b"2")];
         assert!(matches!(plan_tree("X", &dup, &TreeOptions::default()), Err(ImageError::Invalid(_))));
         assert!(plan_tree("X", &[memfile("", b"1")], &TreeOptions::default()).is_err());
+        let huge = TreeEntry::file("huge.bin", PathBuf::new(), 234 << 30);
+        assert!(matches!(plan_tree("X", &[huge], &TreeOptions::default()), Err(ImageError::Invalid(_))), "needs more than 234 extents");
         let long = "y".repeat(300);
         assert!(plan_tree("X", &[memfile(&long, b"1")], &TreeOptions::default()).is_err());
         // Non-Latin-1 names use 16-bit characters in UDF but stay valid.

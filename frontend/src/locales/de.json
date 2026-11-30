@@ -69,7 +69,6 @@
  "studio.layerbreak.uebernehmen": "Übernehmen",
  "studio.layerbreak.schliessen": "Schließen",
  "studio.layerbreak.layerwechselIfoInspektor": "Layerwechsel (IFO-Inspektor)",
- "studio.layerbreak.schicht0Schicht1": "Schicht 0: {fmtSectors}, Schicht 1: {fmtSectors2}",
  "studio.tools.discImages": "Disc-Images",
  "studio.tools.dateiWaehlen": "Datei wählen …",
  "studio.tools.aendertDieBezeichnungDirekt": "Ändert die Bezeichnung direkt im Image (ISO 9660, Joliet und UDF; Prüfsummen werden neu berechnet). Erlaubt sind A–Z, 0–9 und _.",

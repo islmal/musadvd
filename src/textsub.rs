@@ -17,6 +17,7 @@ use rayon::prelude::*;
 use unicode_bidi::BidiInfo;
 
 use crate::author::TvStandard;
+use crate::menu::Coverage;
 use crate::subpic::{Decoded, Picture};
 
 const EM_PX: f32 = 31.0;
@@ -811,18 +812,13 @@ pub fn render_cue_on(c: &Canvas, cue_lines: &[String]) -> Option<(RgbaImage, u32
     }
 
     let mut img = RgbaImage::new(w as u32, h as u32);
-    let r = c.outline;
+    let grown = outline_mask(&ink, w, h, c.outline);
     for y in 0..h as i32 {
         for x in 0..w as i32 {
             let idx = y as usize * w + x as usize;
             let px = if let Some(fill_color) = ink[idx] {
                 fill_color
-            } else if (-r..=r).any(|dy| {
-                (-r..=r).any(|dx| {
-                    let (xx, yy) = (x + dx, y + dy);
-                    dx * dx + dy * dy <= r * r + 1 && xx >= 0 && yy >= 0 && (xx as usize) < w && (yy as usize) < h && ink[yy as usize * w + xx as usize].is_some()
-                })
-            }) {
+            } else if grown.data[idx] > 0.0 {
                 EDGE
             } else {
                 continue;
@@ -831,6 +827,17 @@ pub fn render_cue_on(c: &Canvas, cue_lines: &[String]) -> Option<(RgbaImage, u32
         }
     }
     Some((img, x0 as u32, y0 as u32))
+}
+
+/// Text coverage grown once by the outline radius, instead of testing a window around every pixel.
+/// Disc is `dx²+dy² <= r²+r` (dilate) vs the former `<= r²+1`; identical for r <= 3, which holds
+/// no extra lattice point, and one pixel wider at diagonals for r >= 4 (outline is capped at 6).
+fn outline_mask(ink: &[Option<Rgba<u8>>], w: usize, h: usize, r: i32) -> Coverage {
+    let mut cov = Coverage::new(w as u32, h as u32);
+    for (d, i) in cov.data.iter_mut().zip(ink) {
+        *d = if i.is_some() { 1.0 } else { 0.0 };
+    }
+    cov.dilate(r.max(0) as u32)
 }
 
 /// Renders all cues in parallel into pictures on the DVD frame of `tv`.
@@ -858,6 +865,29 @@ fn render_cues_on(cues: &[Cue], tv: TvStandard, canvas: &Canvas) -> Decoded {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outline_mask_matches_window_test() {
+        let (w, h) = (24usize, 20usize);
+        let mut ink = vec![None; w * h];
+        for (x, y) in [(10, 8), (11, 8), (11, 9), (3, 3)] {
+            ink[y * w + x] = Some(FILL);
+        }
+        for r in 0..=3i32 {
+            let grown = outline_mask(&ink, w, h, r);
+            for y in 0..h as i32 {
+                for x in 0..w as i32 {
+                    let old = (-r..=r).any(|dy| {
+                        (-r..=r).any(|dx| {
+                            let (xx, yy) = (x + dx, y + dy);
+                            dx * dx + dy * dy <= r * r + 1 && xx >= 0 && yy >= 0 && (xx as usize) < w && (yy as usize) < h && ink[yy as usize * w + xx as usize].is_some()
+                        })
+                    });
+                    assert_eq!(grown.data[y as usize * w + x as usize] > 0.0, old, "r={r} at {x},{y}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn region_picks_its_own_han_glyphs() {

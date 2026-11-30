@@ -755,41 +755,26 @@ pub fn parse_loudnorm_reports(log: &str, tracks: usize) -> Vec<Option<String>> {
         .collect()
 }
 
-/// Arguments of the measuring run for audio stream `index` of `info` (the used section only).
-pub fn loudnorm_measure_args(info: &MediaInfo, index: u32) -> Vec<OsString> {
+/// Arguments of the measuring run for the audio streams of `tracks` (`None` = silent filler,
+/// skipped) of `info` (the used section only): one null output per track, so the file is read
+/// once. Filters are tagged `loudnorm@m{position}` for [`parse_loudnorm_reports`].
+pub fn loudnorm_measure_args(info: &MediaInfo, tracks: &[Option<&AudioStream>]) -> Vec<OsString> {
     let mut a = info.input_args();
-    a.extend(["-map".into(), format!("0:{index}").into(), "-vn".into(), "-sn".into(), "-af".into()]);
-    a.extend([format!("loudnorm={LOUDNORM_TARGET}:print_format=json").into(), "-f".into(), "null".into(), NULL_DEVICE.into()]);
+    for (n, t) in tracks.iter().enumerate().filter_map(|(n, t)| Some((n, (*t)?))) {
+        a.extend(["-map".into(), format!("0:{}", t.index).into(), "-vn".into(), "-sn".into(), "-af".into()]);
+        a.extend([format!("loudnorm@m{n}={LOUDNORM_TARGET}:print_format=json").into(), "-f".into(), "null".into(), NULL_DEVICE.into()]);
+    }
     a
 }
 
 /// Loudness filter per audio track (`None` for silent filler tracks and tracks that cannot be
-/// measured): one measuring run each, the first half of loudnorm's two-pass mode.
+/// measured): one measuring run for all tracks, the first half of loudnorm's two-pass mode.
 pub async fn measure_loudnorm(tools: &Toolchain, info: &MediaInfo, tracks: &[Option<&AudioStream>]) -> Result<Vec<Option<String>>, ToolError> {
-    // The tracks are independent measuring runs (a title has only a handful): run them side by
-    // side in a JoinSet, whose drop aborts them (and kills their ffmpeg) when the build is
-    // cancelled, then fold in track order so the first error in order wins.
-    let mut set = tokio::task::JoinSet::new();
-    for (i, track) in tracks.iter().enumerate() {
-        if let Some(t) = track {
-            let tools = tools.clone();
-            let args = loudnorm_measure_args(info, t.index);
-            set.spawn(async move { (i, tools.ffmpeg_report(&args).await) });
-        }
+    if tracks.iter().all(Option::is_none) {
+        return Ok(vec![None; tracks.len()]);
     }
-    let mut logs: Vec<Option<Result<String, ToolError>>> = tracks.iter().map(|_| None).collect();
-    while let Some(res) = set.join_next().await {
-        let (i, log) = res.map_err(|e| ToolError::Io { tool: "ffmpeg".into(), error: std::io::Error::other(e) })?;
-        logs[i] = Some(log);
-    }
-    let mut filters = Vec::new();
-    for log in logs {
-        filters.push(match log {
-            Some(log) => parse_loudnorm_report(&log?).map(|l| l.filter()),
-            None => None,
-        });
-    }
-    Ok(filters)
+    let log = tools.ffmpeg_report(&loudnorm_measure_args(info, tracks)).await?;
+    Ok(parse_loudnorm_reports(&log, tracks.len()))
 }
 
 /// Last `crop=w:h:x:y` that ffmpeg's `cropdetect` logged (with `reset=0` the largest picture seen).
@@ -1321,6 +1306,69 @@ fn cleanup_two_pass(job: &EncodeJob) -> Result<(), ToolError> {
     job.cleanup_passlogs().map_err(|error| ToolError::Io { tool: "2-pass log cleanup".into(), error })
 }
 
+/// A boxed ffmpeg-backed job, so a runtime-sized set of them can be joined.
+type ToolJob<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, ToolError>> + Send + 'a>>;
+
+/// Polls all `futures` side by side and returns their outputs in order; the first error in order
+/// wins and dropping the rest cancels them (and kills their ffmpeg).
+async fn join_all_ordered<T: Send>(futures: Vec<ToolJob<'_, T>>) -> Result<Vec<T>, ToolError> {
+    let mut futures: Vec<_> = futures.into_iter().map(Some).collect();
+    let mut done: Vec<Option<Result<T, ToolError>>> = futures.iter().map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut pending = false;
+        for (f, d) in futures.iter_mut().zip(done.iter_mut()) {
+            if let Some(fut) = f {
+                match fut.as_mut().poll(cx) {
+                    std::task::Poll::Ready(r) => {
+                        *d = Some(r);
+                        *f = None;
+                    }
+                    std::task::Poll::Pending => pending = true,
+                }
+            }
+        }
+        if pending { std::task::Poll::Pending } else { std::task::Poll::Ready(()) }
+    })
+    .await;
+    done.into_iter().map(|r| r.expect("polled to completion")).collect()
+}
+
+/// Writes the spumux XML of every subtitle stream (job streams, then external files) and returns
+/// the `(xml, disc stream id)` stages. Each stream is its own full read of the file, so they run
+/// concurrently; subtitle `n` becomes disc stream `stream_ids[n]` (`n` when absent).
+async fn prepare_subtitle_stages(
+    tools: &Toolchain,
+    job: &EncodeJob<'_>,
+    external_subtitles: &[ExternalSubtitle],
+    stream_ids: &[u32],
+) -> Result<Vec<(String, u32)>, ToolError> {
+    let mut jobs: Vec<ToolJob<'_, (String, u32)>> = Vec::new();
+    for (n, sub) in job.subtitles.iter().enumerate() {
+        jobs.push(Box::pin(async move {
+            let text = if sub.kind == SubtitleKind::Text || sub.codec == "dvb_teletext" {
+                text_subtitle_xml(job, n, sub).await?
+            } else {
+                bitmap_subtitle_xml(tools, job, n, sub).await?
+            };
+            write_subtitle_xml(job, n, text, stream_ids)
+        }));
+    }
+    for (i, ext) in external_subtitles.iter().enumerate() {
+        let n = job.subtitles.len() + i;
+        jobs.push(Box::pin(async move {
+            let text = external_subtitle_xml(tools, job, n, ext).await?;
+            write_subtitle_xml(job, n, text, stream_ids)
+        }));
+    }
+    join_all_ordered(jobs).await
+}
+
+fn write_subtitle_xml(job: &EncodeJob<'_>, n: usize, text: String, stream_ids: &[u32]) -> Result<(String, u32), ToolError> {
+    let xml = job.subtitle_xml(n);
+    std::fs::write(job.dir.join(&xml), text).map_err(|error| ToolError::Io { tool: "work folder".into(), error })?;
+    Ok((xml, stream_ids.get(n).copied().unwrap_or(n as u32)))
+}
+
 /// [`run_encode`] with additional standalone external subtitle files (`external_subtitles`),
 /// numbered after `job.subtitles`. Subtitle `n` of that list becomes disc stream
 /// `stream_ids[n]` (stream `n` when `stream_ids` is empty).
@@ -1333,29 +1381,10 @@ pub async fn run_encode_with_external(
     mut progress: impl FnMut(EncodePhase, FfmpegProgress),
 ) -> Result<Vec<String>, ToolError> {
     let duration = job.info.duration_secs;
-    let io = |error| ToolError::Io { tool: "work folder".into(), error };
-    let mut stages = Vec::new();
-    let id = |n: usize| stream_ids.get(n).copied().unwrap_or(n as u32);
     if let Some(args) = job.subtitle_args() {
         tools.ffmpeg(&args, duration, |_| {}).await?;
     }
-    for (n, sub) in job.subtitles.iter().enumerate() {
-        let xml = job.subtitle_xml(n);
-        let text = if sub.kind == SubtitleKind::Text || sub.codec == "dvb_teletext" {
-            text_subtitle_xml(job, n, sub).await?
-        } else {
-            bitmap_subtitle_xml(tools, job, n, sub).await?
-        };
-        std::fs::write(job.dir.join(&xml), text).map_err(io)?;
-        stages.push((xml, id(n)));
-    }
-    for (i, ext) in external_subtitles.iter().enumerate() {
-        let n = job.subtitles.len() + i;
-        let xml = job.subtitle_xml(n);
-        let text = external_subtitle_xml(tools, job, n, ext).await?;
-        std::fs::write(job.dir.join(&xml), text).map_err(io)?;
-        stages.push((xml, id(n)));
-    }
+    let stages = prepare_subtitle_stages(tools, job, external_subtitles, stream_ids).await?;
     let gpu_scale = if !job.copy_video {
         if let (Some(hw), Some(v)) = (job.hwaccel, job.info.video.as_ref()) {
             can_gpu_scale(v, job.video, hw) && probe_gpu_scale_cached(tools, &job.info.path, v, hw).await
@@ -1396,29 +1425,10 @@ pub async fn run_encode_with_external_to_sink(
     mut progress: impl FnMut(EncodePhase, FfmpegProgress),
 ) -> Result<Vec<String>, ToolError> {
     let duration = job.info.duration_secs;
-    let io = |error| ToolError::Io { tool: "work folder".into(), error };
-    let mut stages = Vec::new();
-    let id = |n: usize| stream_ids.get(n).copied().unwrap_or(n as u32);
     if let Some(args) = job.subtitle_args() {
         tools.ffmpeg(&args, duration, |_| {}).await?;
     }
-    for (n, sub) in job.subtitles.iter().enumerate() {
-        let xml = job.subtitle_xml(n);
-        let text = if sub.kind == SubtitleKind::Text || sub.codec == "dvb_teletext" {
-            text_subtitle_xml(job, n, sub).await?
-        } else {
-            bitmap_subtitle_xml(tools, job, n, sub).await?
-        };
-        std::fs::write(job.dir.join(&xml), text).map_err(io)?;
-        stages.push((xml, id(n)));
-    }
-    for (i, ext) in external_subtitles.iter().enumerate() {
-        let n = job.subtitles.len() + i;
-        let xml = job.subtitle_xml(n);
-        let text = external_subtitle_xml(tools, job, n, ext).await?;
-        std::fs::write(job.dir.join(&xml), text).map_err(io)?;
-        stages.push((xml, id(n)));
-    }
+    let stages = prepare_subtitle_stages(tools, job, external_subtitles, stream_ids).await?;
     let gpu_scale = if !job.copy_video {
         if let (Some(hw), Some(v)) = (job.hwaccel, job.info.video.as_ref()) {
             can_gpu_scale(v, job.video, hw) && probe_gpu_scale_cached(tools, &job.info.path, v, hw).await
@@ -2701,6 +2711,8 @@ pub enum MenuBackground {
 pub enum MenuLayer {
     /// Frame-sized transparent PNG with the static elements of this layer.
     Image(PathBuf),
+    /// PNG cropped to the drawn bounding box, placed at (x, y): keeps per-frame blends small.
+    ImageAt { path: PathBuf, x: u32, y: u32 },
     /// A moving clip in a box (rotation in 90° steps, clockwise).
     Video { clip: ClipSource, x: u32, y: u32, width: u32, height: u32, rotation: u32, fit: Fit, opacity: f32 },
 }
@@ -3155,10 +3167,15 @@ fn custom_menu_graph(
         let input = i + 1;
         let extra = slot_counts.get(&i).copied().unwrap_or(0);
         match layer {
-            MenuLayer::Image(png) => {
+            MenuLayer::Image(_) | MenuLayer::ImageAt { .. } => {
+                let (png, x, y) = match layer {
+                    MenuLayer::ImageAt { path, x, y } => (path, *x, *y),
+                    MenuLayer::Image(p) => (p, 0, 0),
+                    MenuLayer::Video { .. } => unreachable!(),
+                };
                 single_still_input(&mut a, rate, png);
                 f.push(format!("[{input}:v]format=rgba,setsar=1,loop=loop=-1:size=1,trim=duration={d},setpts=N/FRAME_RATE/TB[l{i}]"));
-                f.push(format!("[{cur}][l{i}]overlay=0:0:format=yuv420[m{i}]"));
+                f.push(format!("[{cur}][l{i}]overlay={x}:{y}:format=yuv420[m{i}]"));
             }
             MenuLayer::Video { clip, x, y, width, height, rotation, fit, opacity } => {
                 if let Some(hw) = hwaccel {
@@ -4274,9 +4291,14 @@ mod tests {
         assert!(parse_loudnorm_report(&log.replace("-27.61", "-inf")).is_none());
         assert!(parse_loudnorm_report("nothing here").is_none());
         let info = bd_info();
-        let args: Vec<String> = loudnorm_measure_args(&info, 1).iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        // Two tracks with a silent filler between them: one run, one output per real track.
+        let tracks = [Some(&info.audio[0]), None, Some(&info.audio[0])];
+        let args: Vec<String> = loudnorm_measure_args(&info, &tracks).iter().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(args[..2], ["-i", "in.mkv"]);
-        assert!(args.join(" ").contains("-map 0:1 -vn -sn -af loudnorm=I=-23:TP=-1:LRA=20:print_format=json -f null"), "{args:?}");
+        let joined = args.join(" ");
+        let idx = info.audio[0].index;
+        assert!(joined.contains(&format!("-map 0:{idx} -vn -sn -af loudnorm@m0=I=-23:TP=-1:LRA=20:print_format=json -f null")), "{args:?}");
+        assert!(joined.contains("loudnorm@m2=") && !joined.contains("loudnorm@m1="), "{args:?}");
     }
 
     #[test]

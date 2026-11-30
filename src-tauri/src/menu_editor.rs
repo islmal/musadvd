@@ -79,14 +79,19 @@ fn frame_of(tv: &str) -> Frame {
 
 /// All problems of `layout` for these titles (empty = ready to build).
 #[tauri::command]
-pub fn check_layout(layout: CustomLayout, titles: Vec<EditorTitle>, tv: String) -> Vec<String> {
-    let titles = layout_titles(&titles);
-    let result = match frame_of(&tv) {
-        Frame::Tv(tv) => layout::validate(&layout, &titles, tv),
-        Frame::Bd(frame) => layout::validate_bd(&layout, &titles, frame),
+pub async fn check_layout(layout: CustomLayout, titles: Vec<EditorTitle>, tv: String) -> Result<Vec<String>, String> {
+    // ffprobe per media file must not run on the UI thread.
+    tauri::async_runtime::spawn_blocking(move || check_layout_sync(&layout, &titles, &tv)).await.map_err(|e| e.to_string())
+}
+
+fn check_layout_sync(layout: &CustomLayout, titles: &[EditorTitle], tv: &str) -> Vec<String> {
+    let titles = layout_titles(titles);
+    let result = match frame_of(tv) {
+        Frame::Tv(tv) => layout::validate(layout, &titles, tv),
+        Frame::Bd(frame) => layout::validate_bd(layout, &titles, frame),
     };
     let mut errs = result.err().map(|e| e.0).unwrap_or_default();
-    errs.extend(check_media_streams(&layout));
+    errs.extend(check_media_streams(layout));
     errs
 }
 
@@ -106,9 +111,15 @@ fn has_stream(ffprobe: &Path, path: &Path, kind: &str) -> Option<bool> {
 fn check_media_streams(layout: &CustomLayout) -> Vec<String> {
     let Some(ffprobe) = musadvd::tools::find_tool("ffprobe") else { return vec![] };
     let mut errs = Vec::new();
+    // One ffprobe per (file, kind), however many elements reuse the file.
+    let mut probed: std::collections::HashMap<(std::path::PathBuf, String), Option<bool>> = Default::default();
     for m in &layout.menus {
         let mut check = |p: &Path, kind: &str, what: &str| {
-            if p.is_file() && has_stream(&ffprobe, p, kind) == Some(false) {
+            if !p.is_file() {
+                return;
+            }
+            let has = *probed.entry((p.to_path_buf(), kind.to_string())).or_insert_with(|| has_stream(&ffprobe, p, kind));
+            if has == Some(false) {
                 errs.push(format!("Menu '{}': {what} '{}' has no {kind} stream", m.name, p.display()));
             }
         };
@@ -324,14 +335,14 @@ mod tests {
                 subtitle_tracks: vec![],
             }]
         };
-        assert!(check_layout(layout.clone(), t(5), "PAL".into()).is_empty());
-        let errs = check_layout(layout, t(3), "PAL".into());
+        assert!(check_layout_sync(&layout.clone(), &t(5), "PAL").is_empty());
+        let errs = check_layout_sync(&layout, &t(3), "PAL");
         assert!(errs[0].contains("Chapter 5"), "{errs:?}");
         assert!(image_preview("x.txt".into()).is_err());
         // Blu-ray: the 720×576 default canvas is not 16:9; chapters are checked the same way.
-        let errs = check_layout(layout_with_canvas(1920, 1080), t(3), "BD1080".into());
+        let errs = check_layout_sync(&layout_with_canvas(1920, 1080), &t(3), "BD1080");
         assert!(errs.iter().all(|e| !e.contains("16:9")) && errs[0].contains("Chapter 5"), "{errs:?}");
-        let errs = check_layout(layout_with_canvas(720, 576), t(5), "BD720".into());
+        let errs = check_layout_sync(&layout_with_canvas(720, 576), &t(5), "BD720");
         assert!(errs.iter().any(|e| e.contains("16:9")), "{errs:?}");
     }
 
@@ -421,7 +432,7 @@ mod tests {
             audio_tracks: vec![],
             subtitle_tracks: vec![],
         }];
-        assert!(check_layout(pal_layout.clone(), t, "PAL".into()).is_empty());
+        assert!(check_layout_sync(&pal_layout.clone(), &t, "PAL").is_empty());
         let navs = menu_navigation(pal_layout.menus[0].clone(), pal_layout.canvas, "PAL".into());
         assert_eq!(navs.len(), 2);
         assert_eq!(navs[0].down.as_deref(), Some("next"));

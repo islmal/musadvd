@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use super::udf::{scan, TreeEntry};
-use super::udf::{charspec, dstring, extents, impl_regid, io, put16, put32, put64, regid, tag_v, ImageError, SectorWriter, Timestamp, Transform, IMPL_ID, SECTOR};
+use super::udf::{charspec, dstring, extents, fid as fid_v, fid_len, fid_name, impl_regid, io, put16, put32, put64, regid, tag_v, ImageError, SectorWriter, Timestamp, Transform, IMPL_ID, SECTOR};
 
 /// Sectors of a BD-R/BD-RE single layer (12,219,392) and dual layer (24,438,784).
 pub const BD25_SECTORS: u64 = 12_219_392;
@@ -131,20 +131,6 @@ impl BdImagePlan {
 
 fn align(v: u32) -> u32 {
     v.div_ceil(UNIT) * UNIT
-}
-
-/// Encoded file name: compression id 8 (one byte per character) or 16 (UTF-16BE).
-fn fid_name(name: &str) -> Vec<u8> {
-    if name.chars().all(|c| (c as u32) < 256) {
-        std::iter::once(8).chain(name.chars().map(|c| c as u8)).collect()
-    } else {
-        std::iter::once(16).chain(name.encode_utf16().flat_map(u16::to_be_bytes)).collect()
-    }
-}
-
-/// Length of a File Identifier Descriptor, padded to 4 bytes.
-fn fid_len(name: Option<&str>) -> usize {
-    (38 + name.map_or(0, |n| fid_name(n).len())).div_ceil(4) * 4
 }
 
 /// Plans an image from `entries` (any depth; parent directories are created as needed).
@@ -288,19 +274,7 @@ pub fn plan_bd_image(root: &Path, label: &str) -> Result<BdImagePlan, ImageError
 
 /// UDF File Identifier Descriptor with its ICB in the metadata partition (reference 1).
 fn fid(name: Option<&str>, dir: bool, icb_block: u32, unique: u32, tag_block: u32) -> Vec<u8> {
-    let enc = name.map(fid_name).unwrap_or_default();
-    let len = fid_len(name);
-    let mut d = vec![0u8; len];
-    put16(&mut d, 16, 1); // file version
-    d[18] = (if dir { 0x02 } else { 0 }) | (if name.is_none() { 0x08 } else { 0 });
-    d[19] = enc.len() as u8;
-    put32(&mut d, 20, SECTOR as u32);
-    put32(&mut d, 24, icb_block);
-    put16(&mut d, 28, 1);
-    put32(&mut d, 32, unique);
-    d[38..38 + enc.len()].copy_from_slice(&enc);
-    tag(&mut d, 257, tag_block, len);
-    d
+    fid_v(name, dir, icb_block, 1, unique, tag_block, DESCRIPTOR_VERSION)
 }
 
 struct EfeParams<'a> {

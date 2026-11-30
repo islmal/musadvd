@@ -2114,15 +2114,39 @@ impl LayerStack {
         let mut out = Vec::with_capacity(self.layers.len());
         let mut slots = Vec::with_capacity(self.slot_count);
         let mut layer_no = 0;
+        let mut after_video = false;
         for b in self.layers {
             match b {
-                BuiltLayer::Image { img, .. } => {
+                BuiltLayer::Image { img, rects } => {
                     let path = out_dir.join(format!("{prefix}_l{layer_no}.png"));
                     layer_no += 1;
-                    img.save(&path).map_err(|e| io(&path, &e))?;
-                    out.push(MenuLayer::Image(path));
+                    // Layers above a video are blended on every motion frame: crop them to what was
+                    // drawn so ffmpeg does not blend a full-screen transparent frame per label.
+                    let bbox = rects.iter().fold(None, |acc: Option<(i64, i64, i64, i64)>, r| {
+                        let (x0, y0) = (r.x.max(0), r.y.max(0));
+                        let (x1, y1) = ((r.x + r.w).min(self.fw as i64), (r.y + r.h).min(self.fh as i64));
+                        if x1 <= x0 || y1 <= y0 {
+                            return acc;
+                        }
+                        Some(acc.map_or((x0, y0, x1, y1), |a| (a.0.min(x0), a.1.min(y0), a.2.max(x1), a.3.max(y1))))
+                    });
+                    match bbox.filter(|_| after_video) {
+                        Some((x0, y0, x1, y1)) => {
+                            let (w, h) = ((x1 - x0) as u32, (y1 - y0) as u32);
+                            image::imageops::crop_imm(&img, x0 as u32, y0 as u32, w, h)
+                                .to_image()
+                                .save(&path)
+                                .map_err(|e| io(&path, &e))?;
+                            out.push(MenuLayer::ImageAt { path, x: x0 as u32, y: y0 as u32 });
+                        }
+                        None => {
+                            img.save(&path).map_err(|e| io(&path, &e))?;
+                            out.push(MenuLayer::Image(path));
+                        }
+                    }
                 }
                 BuiltLayer::Video { layer, intro_slot, .. } => {
+                    after_video = true;
                     if intro_slot {
                         slots.push(out.len());
                     }
@@ -2896,6 +2920,26 @@ impl PageOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layers_above_a_video_are_cropped_to_what_was_drawn() {
+        let dir = std::env::temp_dir().join(format!("layout_crop_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let px = |w, h| RgbaImage::from_pixel(w, h, image::Rgba([255, 0, 0, 255]));
+        let mut stack = LayerStack::new(200, 100);
+        stack.draw(&px(10, 10), 0, 0, 255); // under the video: stays frame-sized
+        let clip = ClipSource { path: "a.mkv".into(), start_secs: 0.0, has_audio: false };
+        let video = MenuLayer::Video { clip, x: 20, y: 20, width: 50, height: 50, rotation: 0, fit: Fit::Cover, opacity: 1.0 };
+        stack.push_video(video, 20, 20, 50, 50, false);
+        stack.draw(&px(30, 8), 30, 30, 255); // label over the video
+        stack.draw(&px(20, 5), 50, 35, 255); // overlaps the label: shares its layer, bbox grows
+        let (layers, _) = stack.finish(&dir, "t").unwrap();
+        assert!(matches!(&layers[0], MenuLayer::Image(_)));
+        let MenuLayer::ImageAt { path, x, y } = &layers[2] else { panic!("{:?}", layers[2]) };
+        assert_eq!((*x, *y), (30, 30));
+        assert_eq!(image::image_dimensions(path).unwrap(), (40, 10));
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     fn titles(n: usize) -> Vec<LayoutTitle> {
         (1..=n)

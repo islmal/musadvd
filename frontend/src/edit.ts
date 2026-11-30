@@ -16,6 +16,7 @@ import {
   type VideoMetadata,
 } from "./api";
 import { fmtNumber, t as tr } from "./i18n";
+import { el as h } from "./studio/ui";
 
 /** The part of a project title this tab edits. */
 export interface EditTarget {
@@ -60,21 +61,6 @@ export interface EditHooks {
 const MIN_SECS = 1;
 const MIN_PIXELS = 64;
 const MAX_CHAPTERS = 99;
-
-type Child = Node | string | null | undefined | false;
-
-function h<K extends keyof HTMLElementTagNameMap>(tag: K, props: Record<string, unknown> = {}, ...children: Child[]): HTMLElementTagNameMap[K] {
-  const e = document.createElement(tag);
-  for (const [k, v] of Object.entries(props)) {
-    if (v === undefined || v === null || v === false) continue;
-    if (k === "class") e.className = String(v);
-    else if (k.startsWith("on") && typeof v === "function") e.addEventListener(k.slice(2), v as EventListener);
-    else if (k in e && typeof v !== "string") (e as unknown as Record<string, unknown>)[k] = v;
-    else e.setAttribute(k, v === true ? "" : String(v));
-  }
-  for (const c of children) if (c !== null && c !== undefined && c !== false) e.append(c);
-  return e;
-}
 
 /** `h:mm:ss.d` */
 export function fmtPrecise(secs: number): string {

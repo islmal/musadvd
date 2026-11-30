@@ -1,6 +1,6 @@
 // Layer break modal: the cells of a DVD-Video image or folder that make a legal layer break.
 import * as api from "./api";
-import { el, fmtSectors, modal } from "./ui";
+import { el, modal } from "./ui";
 import { t } from "../i18n";
 
 /**
@@ -83,5 +83,3 @@ export async function openLayerBreak(source: string, onPick?: (c: api.Candidate)
   modal(t("studio.layerbreak.layerwechselIfoInspektor"), body, buttons, true);
   await load();
 }
-
-export const describeBreak = (c: api.Candidate) => t("studio.layerbreak.schicht0Schicht1", { fmtSectors: fmtSectors(c.l0_sectors), fmtSectors2: fmtSectors(c.l1_sectors) });

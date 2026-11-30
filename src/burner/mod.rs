@@ -32,7 +32,6 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-#[cfg(any(windows, test))]
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -822,17 +821,12 @@ pub fn verify_against_source(
     }
 }
 
-// Only Windows' post-burn verify waits for the tray (the SG_IO writer verifies in place).
-#[cfg(any(windows, test))]
+// Shared by the SPTI and the direct MMC writer: the verify waits for the tray to close.
 pub(crate) const MANUAL_TRAY_PROMPT: &str = "The drive cannot close its tray itself - push the tray in to verify the disc …";
-#[cfg(windows)]
 pub(crate) const TRAY_WARN_AFTER: Duration = Duration::from_secs(5);
-#[cfg(windows)]
 pub(crate) const TRAY_TIMEOUT: Duration = Duration::from_secs(180);
-#[cfg(windows)]
 pub(crate) const TRAY_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
-#[cfg(any(windows, test))]
 /// Outcome of a single readiness check while waiting for a tray to close before verification.
 pub(crate) enum TrayPoll<T> {
     /// Drive is ready (or hit an unrecoverable error that the verify open/read should report).
@@ -843,7 +837,6 @@ pub(crate) enum TrayPoll<T> {
     Settling,
 }
 
-#[cfg(any(windows, test))]
 /// Polls until the tray is closed and the drive is ready for verification, asking the drive to
 /// load once on the first `Absent`, prompting the user on `progress_tx` after `warn_after` if a
 /// slim manual-latch drive cannot close itself, and giving up after `timeout` (`Ok(None)`).
@@ -887,7 +880,6 @@ pub(crate) fn wait_for_tray<T>(
 }
 
 /// SCSI `TEST UNIT READY` / `START STOP UNIT` tray wait for verification.
-#[cfg(windows)]
 pub(crate) fn wait_for_scsi_tray(
     t: &dyn spti::ScsiTransport,
     cancel: &AtomicBool,
@@ -896,7 +888,6 @@ pub(crate) fn wait_for_scsi_tray(
     wait_for_scsi_tray_with(t, cancel, progress_tx, TRAY_WARN_AFTER, TRAY_TIMEOUT, TRAY_POLL_INTERVAL)
 }
 
-#[cfg(any(windows, test))]
 fn wait_for_scsi_tray_with(
     t: &dyn spti::ScsiTransport,
     cancel: &AtomicBool,

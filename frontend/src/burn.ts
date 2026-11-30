@@ -22,26 +22,9 @@ import {
 import { DEFAULT_LABEL, MAX_LABEL, sanitizeLabel } from "./label";
 import { fmtNumber, t } from "./i18n";
 import { confirmKind, eraseDefault } from "./burnConfirm";
-import { modal } from "./studio/ui";
+import { el, modal } from "./studio/ui";
 
 type Child = Node | string | null | undefined | false;
-
-function el<K extends keyof HTMLElementTagNameMap>(
-  tag: K,
-  props: Record<string, unknown> = {},
-  ...children: Child[]
-): HTMLElementTagNameMap[K] {
-  const e = document.createElement(tag);
-  for (const [k, v] of Object.entries(props)) {
-    if (v === undefined || v === null || v === false) continue;
-    if (k === "class") e.className = String(v);
-    else if (k.startsWith("on") && typeof v === "function") e.addEventListener(k.slice(2), v as EventListener);
-    else if (k in e && typeof v !== "string") (e as unknown as Record<string, unknown>)[k] = v;
-    else e.setAttribute(k, v === true ? "" : String(v));
-  }
-  for (const c of children) if (c !== null && c !== undefined && c !== false) e.append(c);
-  return e;
-}
 
 const COUNTDOWN_SECS = 20;
 const MEDIA_POLL_MS = 4000;

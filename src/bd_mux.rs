@@ -35,6 +35,9 @@ const PCR_DELTA: i64 = 3000;
 const PSI_DELTA: i64 = 5000;
 const SIT_INTERVAL: i64 = 76_900;
 const VBV_LEN: i64 = 45_000;
+/// An audio track whose last unit is this far (10 s, 90 kHz) behind the video has ended. ffmpeg
+/// interleaves its output within `max_interleave_delta` (default 10 s), so a running track never lags more.
+const TRACK_ENDED_LAG: i64 = 900_000;
 /// Files are padded to 32 packets (6144 bytes).
 const ALIGN_PACKETS: usize = 32;
 const ATS_MASK: u64 = 0x3FFF_FFFF;
@@ -1036,6 +1039,8 @@ impl MuxJob {
             sub_aus.sort_by_key(|a| (a.dts, a.pid));
             sub_aus.into()
         };
+        // DTS of the last unit queued per stream (video first); see `TRACK_ENDED_LAG`.
+        let mut last_dts: Vec<Option<i64>> = vec![None; queues.len()];
         let mut ended = false;
         let mut packetizer: Option<Packetizer<BufWriter<std::fs::File>>> = None;
         let mut max_idx_pts = 0i64;
@@ -1049,17 +1054,24 @@ impl MuxJob {
                         if idx == 0 {
                             let au = video.au(pes, bd_clip::VIDEO_PID)?;
                             max_idx_pts = max_idx_pts.max(au.pts);
+                            last_dts[0] = Some(au.dts);
                             queues[0].push_back(au);
                         } else {
                             queues[idx].extend(audio[idx - 1].au(pes, bd_clip::AUDIO_PID + idx as u16 - 1)?);
+                            if let Some(a) = queues[idx].back() {
+                                last_dts[idx] = Some(a.dts);
+                            }
                         }
                     }
                     Some((idx, _)) => return Err(bad(format!("ffmpeg delivered an unexpected data stream {idx}"))),
                     None => ended = true,
                 }
             }
-            // Every running stream needs a queued unit before the earliest one can be written.
-            while (ended || queues.iter().all(|q| !q.is_empty())) && (!queues.iter().all(VecDeque::is_empty) || !sub_queue.is_empty()) {
+            // Every running stream needs a queued unit before the earliest one can be written; an
+            // audio track far behind the video has ended and must not hold the video in memory.
+            // (For the video itself the lag is 0, so it always waits.)
+            let waits = |q: &VecDeque<Au>, last: &Option<i64>| q.is_empty() && !last.zip(last_dts[0]).is_some_and(|(a, v)| v - a > TRACK_ENDED_LAG);
+            while (ended || !queues.iter().zip(&last_dts).any(|(q, l)| waits(q, l))) && (!queues.iter().all(VecDeque::is_empty) || !sub_queue.is_empty()) {
                 if packetizer.is_none() {
                     if queues[0].is_empty() {
                         return Err(bad("ffmpeg delivered no video".into()));
@@ -1471,5 +1483,64 @@ mod tests {
         let a0 = clock.au(Pes { pts: Some(0), dts: Some(0), payload: aus[0].1.clone() }, bd_clip::VIDEO_PID).unwrap();
         let a1 = clock.au(Pes { pts: Some(1800), dts: Some(1800), payload: aus[1].1.clone() }, bd_clip::VIDEO_PID).unwrap();
         assert_eq!((a0.dts, a1.dts, a0.dur), (BASE_PTS, BASE_PTS + 1800, 1800));
+    }
+
+    /// Hands out `ts` and notes the `.m2ts` size once nearly all input is consumed.
+    struct Probe<'a> {
+        ts: &'a [u8],
+        m2ts: PathBuf,
+        size_near_end: Option<u64>,
+    }
+
+    impl Read for Probe<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.ts.len() < 188 * 100 && self.size_near_end.is_none() {
+                self.size_near_end = Some(std::fs::metadata(&self.m2ts).map_or(0, |m| m.len()));
+            }
+            self.ts.read(buf)
+        }
+    }
+
+    #[test]
+    fn short_audio_track_does_not_hold_back_video() {
+        let sps = interlaced_sps_nal();
+        // 30 s of 25i video (1500 fields, ~9 MB) and only 2 s of AC-3 (63 frames of 32 ms).
+        let mut units: Vec<(i64, bool, Vec<u8>)> = (0..1500).map(|i| (i * 1800, true, field_au((i % 50 == 0).then_some(&sps), i % 50 == 0, 6000))).collect();
+        let mut ac3 = unhex("0b77fe95144043e106f46370");
+        ac3.resize(768, 0);
+        units.extend((0..63).map(|i| (i * 2880, false, ac3.clone())));
+        units.sort_by_key(|u| (u.0, !u.1));
+        let mut ts = Vec::new();
+        for (pts, video, payload) in units {
+            let mut chunk = ts_of_aus(&[(pts, payload)]);
+            if !video {
+                chunk.chunks_mut(188).for_each(|p| p[2] = 0x01); // PID 0x101 = first audio track
+            }
+            ts.extend(chunk);
+        }
+
+        let dir = std::env::temp_dir().join(format!("bdmux-short-audio-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let job = MuxJob {
+            mkv: PathBuf::new(),
+            video: VideoSpec { fps: (25, 1), width: 1920, interlaced: true, copy_vbv: None },
+            audio: vec![(Codec::Ac3, *b"eng")],
+            subs: Vec::new(),
+            chapters: Vec::new(),
+            number: 0,
+            still: false,
+            bdmv: dir.join("BDMV"),
+            duration_secs: 30.0,
+        };
+        let mut probe = Probe { ts: &ts, m2ts: dir.join("BDMV/STREAM/00000.m2ts"), size_near_end: None };
+        let summary = job.mux(&mut probe).unwrap();
+        // Video past the audio's end was written while ffmpeg was still delivering, not buffered:
+        // more than the 4 MiB write buffer reached the file.
+        assert!(probe.size_near_end.unwrap() > 4 << 20, "{:?}", probe.size_near_end);
+
+        let out = std::fs::read(dir.join("BDMV/STREAM/00000.m2ts")).unwrap();
+        let starts = |pid: u16| out.chunks(bd_clip::PACKET).filter(|p| p[5] & 0x40 != 0 && (p[5] as u16 & 0x1F) << 8 | p[6] as u16 == pid).count();
+        assert_eq!((summary.pictures, starts(bd_clip::VIDEO_PID), starts(bd_clip::AUDIO_PID)), (1500, 1500, 63));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -968,21 +968,6 @@ function copyTypography(src: CustomMenu, m: CustomMenu): void {
   }
 }
 
-export function applyStyleToSimilar(layout: CustomLayout, menuId: string): number {
-  const src = layout.menus.find((m) => m.id === menuId);
-  if (!src) return 0;
-  let changed = 0;
-  for (const m of layout.menus) {
-    if (m === src || menuGroup(m) !== menuGroup(src)) continue;
-    const before = JSON.stringify(m);
-    copyTypography(src, m);
-    m.background.color = src.background.color;
-    m.background.gradientOverlay = src.background.gradientOverlay;
-    if (JSON.stringify(m) !== before) changed++;
-  }
-  return changed;
-}
-
 export type BatchScope = "group" | "all" | "selected";
 export interface BatchOptions {
   scope: BatchScope;

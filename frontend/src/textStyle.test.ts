@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ButtonNav } from "./api";
 import { hexToRgba, resolveNav, textBoxCss, textGlyphCss } from "./textStyle";
-import { applyStyleToSimilar, computeNavigationFallback, emptyMenu, scaleMenuToBluray, text, type CustomLayout, type CustomMenu, type TextElement } from "./layout";
+import { computeNavigationFallback, emptyMenu, scaleMenuToBluray, text, type CustomMenu, type TextElement } from "./layout";
 
 const T = (extra: Partial<TextElement> = {}) => text(0, 0, 100, 40, "x", extra);
 
@@ -69,19 +69,7 @@ describe("resolveNav", () => {
 });
 
 describe("style propagation and BD scaling", () => {
-  it("applyStyleToSimilar copies the new text fields but not nav/autoExecute", () => {
-    const mk = (extra: Partial<TextElement>) => ({ ...emptyMenu("s", "settings"), elements: [btn("t", 0, 0, extra)] });
-    const a = mk({ bgColor: "#123456", rx: 5, outlineWidth: 2, nav: { up: "z" }, autoExecute: true });
-    const b = mk({ padding: 9 });
-    const layout = { menus: [a, b] } as unknown as CustomLayout;
-    expect(applyStyleToSimilar(layout, a.id)).toBe(1);
-    const e = b.elements[0] as TextElement;
-    expect(e).toMatchObject({ bgColor: "#123456", rx: 5, outlineWidth: 2 });
-    expect(e.padding).toBeUndefined();
-    expect(e.nav).toBeUndefined();
-    expect(e.autoExecute).toBeUndefined();
-  });
-  it("BD scaling multiplies the new geometry by the height ratio", () => {
+ it("BD scaling multiplies the new geometry by the height ratio", () => {
     const e = T({ rx: 4, ry: 4, padding: 8, shadowX: 2, shadowY: 2, shadowBlur: 3, outlineWidth: 1 });
     const m = menuOf(e);
     scaleMenuToBluray(m, { width: 720, height: 576 }, { width: 1920, height: 1080 });

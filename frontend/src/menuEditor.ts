@@ -61,6 +61,7 @@ import { fontPicker } from "./fontPicker";
 import { resolveNav, textBoxCss, textGlyphCss } from "./textStyle";
 import { iconDataUrl, iconSvg } from "./icons";
 import { alphaBounds, clampCrop, trimmedBox } from "./imageCrop";
+import { el } from "./studio/ui";
 import { snapLines, snapMove, snapResize, snapToGrid, ACTION_SAFE, TITLE_SAFE, type Box, type Guide, type SnapLines } from "./snap";
 
 type Child = Node | string | null | undefined | false;
@@ -68,24 +69,6 @@ type Child = Node | string | null | undefined | false;
 interface Command {
   execute(): void;
   undo(): void;
-}
-
-function el<K extends keyof HTMLElementTagNameMap>(
-  tag: K,
-  props: Record<string, unknown> = {},
-  ...children: Child[]
-): HTMLElementTagNameMap[K] {
-  const e = document.createElement(tag);
-  for (const [k, v] of Object.entries(props)) {
-    if (v === undefined || v === null || v === false) continue;
-    if (k === "class") e.className = String(v);
-    else if (k === "style") e.setAttribute("style", String(v));
-    else if (k.startsWith("on") && typeof v === "function") e.addEventListener(k.slice(2), v as EventListener);
-    else if (k in e && typeof v !== "string") (e as unknown as Record<string, unknown>)[k] = v;
-    else e.setAttribute(k, v === true ? "" : String(v));
-  }
-  for (const c of children) if (c !== null && c !== undefined && c !== false) e.append(c);
-  return e;
 }
 
 /** What the main window sends when the editor window asks for its data. */
@@ -400,11 +383,27 @@ export function mountMenuEditor(opts: EditorOptions) {
     });
   }
 
+  /** Each ffmpeg frame grab is a process; a long timeline would otherwise start dozens at once. */
+  let framesActive = 0;
+  const frameWaiting: (() => void)[] = [];
+  async function queueFrame(load: () => Promise<string>): Promise<string> {
+    if (framesActive >= 2) await new Promise<void>((r) => frameWaiting.push(r));
+    framesActive++;
+    try {
+      return await load();
+    } finally {
+      framesActive--;
+      frameWaiting.shift()?.();
+    }
+  }
+
   function preview(kind: "image" | "frame", key: string, load: () => Promise<string>): Promise<string> {
     const k = `${kind}:${key}`;
     let p = previews.get(k);
     if (!p) {
-      p = load();
+      // Same cap as tlThumbs: path+time keys otherwise grow for the whole editor session.
+      if (previews.size > 300) previews.clear();
+      p = kind === "frame" ? queueFrame(load) : load();
       p.catch(() => previews.delete(k));
       previews.set(k, p);
     }

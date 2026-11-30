@@ -948,8 +948,9 @@ pub fn resolve_resource(template_dir: &Path, value: &str) -> Option<PathBuf> {
 
 /// Decoded/fitted images shared by all (parallel) page renders: every page of a menu repeats the same
 /// background, button bitmaps and icons. Keyed by file identity (path + mtime + len) so an edited file
-/// is re-read in a long-lived GUI process. Bounded: results over 8 MiB are not kept and the map is
-/// dropped at 64 entries, so the worst case is about 0.5 GiB.
+/// is re-read in a long-lived GUI process. Bounded: fitted results over 8 MiB (source decodes over
+/// 64 MiB) are not kept, and the map is dropped at 64 entries or [`CACHE_BUDGET`] bytes.
+const CACHE_BUDGET: usize = 512 << 20;
 type ImageKey = (PathBuf, Option<std::time::SystemTime>, u64, u32, u32, u8);
 type Fitted = Arc<(RgbaImage, u32, u32)>;
 
@@ -970,9 +971,13 @@ fn cached_image(
     }
     // Decode outside the lock; a concurrent duplicate decode is harmless.
     let value = Arc::new(make()?);
-    if let Some(k) = key.filter(|_| value.0.as_raw().len() <= 8 << 20) {
+    // Source decodes (mode 0) are what every page re-reads, so they get a larger per-entry cap (a 4K
+    // background is ~33 MiB); fitted results stay at 8 MiB.
+    let size = value.0.as_raw().len();
+    if let Some(k) = key.filter(|k| size <= if k.5 == 0 { 64 << 20 } else { 8 << 20 }) {
         let mut map = image_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if map.len() >= 64 {
+        // Total byte budget (not just entry count) keeps large sources from piling up.
+        if map.len() >= 64 || map.values().map(|v| v.0.as_raw().len()).sum::<usize>() + size > CACHE_BUDGET {
             map.clear();
         }
         map.insert(k, value.clone());
@@ -1807,6 +1812,19 @@ fn build_script(menu_vobs: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_source_decode_is_cached() {
+        // 2400x1200 RGBA = 11.5 MB, over the 8 MiB cap that still applies to fitted results.
+        let dir = std::env::temp_dir().join(format!("cx_menu_bigsrc_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("big.png");
+        RgbaImage::new(2400, 1200).save(&png).unwrap();
+        let a = open_rgba_cached(&png).unwrap();
+        let b = open_rgba_cached(&png).unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn clear_outside_matches_per_pixel_contains() {
