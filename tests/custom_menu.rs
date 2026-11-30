@@ -105,6 +105,57 @@ fn streams(tools: &Toolchain, file: &Path) -> Vec<String> {
     String::from_utf8_lossy(&out.stdout).lines().map(|l| l.trim().trim_end_matches(',').to_string()).collect()
 }
 
+/// For every NAV pack of a menu VOB: (button count, rectangle and command of each button).
+/// PCI = NAV payload after its substream byte; the highlight info starts at 0x60, the buttons at
+/// 0x60 + 46 (22-byte HLI_GI, 24-byte colour table), 18 bytes each.
+type NavButton = ((u32, u32, u32, u32), [u8; 8]);
+
+fn nav_buttons(vob: &Path) -> Vec<(u8, Vec<NavButton>)> {
+    let data = std::fs::read(vob).unwrap();
+    let mut out = Vec::new();
+    for pack in data.as_chunks::<2048>().0 {
+        if pack[..4] != [0, 0, 1, 0xba] {
+            continue;
+        }
+        let mut i = 14 + (pack[13] & 7) as usize;
+        if pack[i..i + 4] == [0, 0, 1, 0xbb] {
+            i += 6 + u16::from_be_bytes([pack[i + 4], pack[i + 5]]) as usize;
+        }
+        if pack[i..i + 4] != [0, 0, 1, 0xbf] || pack[i + 6] != 0 {
+            continue;
+        }
+        let hli = &pack[i + 7 + 0x60..];
+        let n = hli[17];
+        let buttons = (0..n as usize)
+            .map(|b| {
+                let e = &hli[46 + 18 * b..46 + 18 * (b + 1)];
+                let x0 = ((e[0] as u32 & 0x3f) << 4) | (e[1] as u32 >> 4);
+                let x1 = ((e[1] as u32 & 3) << 8) | e[2] as u32;
+                let y0 = ((e[3] as u32 & 0x3f) << 4) | (e[4] as u32 >> 4);
+                let y1 = ((e[4] as u32 & 3) << 8) | e[5] as u32;
+                ((x0, y0, x1, y1), e[10..18].try_into().unwrap())
+            })
+            .collect();
+        out.push((n, buttons));
+    }
+    out
+}
+
+/// Every VOBU of a menu with buttons must carry their rectangles and commands, or the player
+/// shows a page nothing can be selected on.
+fn assert_menu_buttons_usable(vob: &Path) {
+    let navs = nav_buttons(vob);
+    assert!(!navs.is_empty(), "{}: no NAV packs", vob.display());
+    let with_buttons: Vec<_> = navs.iter().filter(|(n, _)| *n > 0).collect();
+    assert!(!with_buttons.is_empty(), "{}: no menu buttons at all", vob.display());
+    for (n, buttons) in with_buttons {
+        for (b, ((x0, y0, x1, y1), cmd)) in buttons.iter().enumerate() {
+            assert!(x1 > x0 && y1 > y0, "{}: button {} of {n} has no rectangle", vob.display(), b + 1);
+            assert!(cmd.iter().any(|&c| c != 0), "{}: button {} of {n} has no command", vob.display(), b + 1);
+        }
+    }
+}
+
 fn duration(tools: &Toolchain, file: &Path) -> f64 {
     let out = Command::new(&tools.ffprobe)
         .args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"])
@@ -148,6 +199,9 @@ fn custom_layout_builds_a_dvd() {
     for f in ["VIDEO_TS.IFO", "VIDEO_TS.VOB", "VTS_01_0.IFO", "VTS_01_0.VOB", "VTS_01_1.VOB", "VTS_02_0.IFO", "VTS_02_1.VOB"] {
         assert!(vts.join(f).is_file(), "{f} missing");
     }
+    // Main menu and titleset 1's root menus: every button is selectable (rectangle + command).
+    assert_menu_buttons_usable(&vts.join("VIDEO_TS.VOB"));
+    assert_menu_buttons_usable(&vts.join("VTS_01_0.VOB"));
     // The main menu: MPEG-2 PAL, AC-3, a subpicture stream with the highlights, ~3 s loop + page 2.
     let s = streams(&tools, &vts.join("VIDEO_TS.VOB"));
     assert!(s.iter().any(|l| l == "mpeg2video,video,720,576"), "{s:?}");
@@ -298,6 +352,7 @@ fn settings_menu_chapter_thumbnails_and_shading() {
     }
     // dvdauthor built the titleset with its menus, both audio streams and the subpicture.
     assert!(report.video_ts.join("VTS_01_0.VOB").is_file());
+    assert_menu_buttons_usable(&report.video_ts.join("VTS_01_0.VOB"));
     assert_eq!(report.titles[0].audio.len(), 2);
     assert_eq!(report.titles[0].subtitles.len(), 1);
     assert_eq!(report.titles[0].chapters, 3);

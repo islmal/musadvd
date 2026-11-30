@@ -298,10 +298,15 @@ impl Toolchain {
         if !crate::spumux::handles_xml(&text) && !crate::spumux::is_menu_xml(&text) {
             return Err(failed("unsupported subpicture XML".into()));
         }
+        let menu = crate::spumux::is_menu_xml(&text);
         let defs = crate::spumux::parse_xml(&text, dir).map_err(|e| failed(e.to_string()))?;
         let (input, output) = (open(dir.join(input), false)?, open(dir.join(output), true)?);
         let id = stream as u8;
         match tokio::task::spawn_blocking(move || crate::spumux::mux(input, output, defs, id)).await {
+            // A menu with no encoded highlight has buttons nobody can select; fail the build instead.
+            Ok(Ok(s)) if menu && s.added == 0 && s.skipped > 0 => {
+                Err(failed(format!("menu highlight could not be encoded ({} skipped) — the menu would have no selectable buttons", s.skipped)))
+            }
             Ok(Ok(s)) => Ok(format!("INFO: {} subtitles added, {} subtitles skipped, offset: {:.2}
 ", s.added, s.skipped, s.offset as f64 / 90000.0)),
             Ok(Err(crate::spumux::SpumuxError::TooComplex(n))) => Err(ToolError::MenuTooComplex { buttons: n }),

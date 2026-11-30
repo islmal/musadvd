@@ -377,6 +377,30 @@ struct Prepared {
     colors: [[u8; 4]; 4],
 }
 
+/// `px` with every run shorter than `k` absorbed by the preceding run (the first one by the
+/// following run); same width. One run remains when `k` exceeds the row.
+fn merge_short_runs(px: &[u8], k: usize) -> Vec<u8> {
+    let mut runs: Vec<(u8, usize)> = Vec::new();
+    for &p in px {
+        match runs.last_mut() {
+            Some(r) if r.0 == p => r.1 += 1,
+            _ => runs.push((p, 1)),
+        }
+    }
+    let mut merged: Vec<(u8, usize)> = Vec::new();
+    for (c, n) in runs {
+        match merged.last_mut() {
+            Some(prev) if n < k => prev.1 += n,
+            _ => merged.push((c, n)),
+        }
+    }
+    if merged.len() > 1 && merged[0].1 < k {
+        let n = merged.remove(0).1;
+        merged[0].1 += n;
+    }
+    merged.iter().flat_map(|&(c, n)| std::iter::repeat_n(c, n)).collect()
+}
+
 /// Encoded SPU; `clut` holds the colours registered so far and gets the visible ones of `bmp`
 /// added. `None` when it does not fit `MAX_SPU` or needs more than 16 colours.
 fn encode_spu(bmp: &Prepared, x: u32, y: u32, force: bool, dur: i64, clut: &mut Vec<[u8; 3]>) -> Option<Vec<u8>> {
@@ -389,10 +413,19 @@ fn encode_spu(bmp: &Prepared, x: u32, y: u32, force: bool, dur: i64, clut: &mut 
         }
         for row in (first..bmp.height as usize).step_by(2) {
             let before = bits.buf.len();
-            bits.line(&bmp.pixels[row * w..(row + 1) * w]);
-            // spumux aborts the whole run on a row of 1440 bits or more; skipping that picture is gentler.
+            let px = &bmp.pixels[row * w..(row + 1) * w];
+            bits.line(px);
+            // spumux aborts the whole run on a row of 1440 bits or more; dropping the picture would leave a
+            // menu without highlights, so such a row is re-encoded with its shortest runs merged away.
             if bits.buf.len() - before >= 180 {
-                return None;
+                for k in 2..=w + 1 {
+                    bits.buf.truncate(before);
+                    bits.free = 8;
+                    bits.line(&merge_short_runs(px, k));
+                    if bits.buf.len() - before < 180 {
+                        break;
+                    }
+                }
             }
         }
     }
@@ -1176,6 +1209,23 @@ mod tests {
         // A solvable menu still succeeds within a tiny budget.
         let mut budget = 10;
         assert!(pick_groups(&packed, &rects[..2], pals, 1, true, &mut budget).unwrap().is_some());
+    }
+
+    /// A full-width row of alternating pixels needs ~360 bytes; it must be simplified, not dropped.
+    #[test]
+    fn overlong_row_is_simplified_not_dropped() {
+        let mut pixels: Vec<u8> = (0..720).map(|i| (i % 2) as u8).collect();
+        pixels.extend(std::iter::repeat_n(1u8, 720));
+        let bmp = Prepared { width: 720, height: 2, pixels, colors: [[0, 0, 0, 0], [255, 255, 255, 255], [0; 4], [0; 4]] };
+        let spu = encode_spu(&bmp, 0, 0, true, -1, &mut Vec::new()).expect("encodes");
+        // The top field (one row) runs from byte 4 to the bottom-field offset stored after command 0x06.
+        let dcsq = u16::from_be_bytes([spu[2], spu[3]]) as usize;
+        assert_eq!(spu[dcsq + 18], 0x06);
+        let bottom = u16::from_be_bytes([spu[dcsq + 21], spu[dcsq + 22]]) as usize;
+        assert!(bottom - 4 < 180, "top row is {} bytes", bottom - 4);
+        let merged = merge_short_runs(&bmp.pixels[..720], 2);
+        assert_eq!(merged.len(), 720);
+        assert!(merged.windows(2).all(|p| p[0] == p[1]));
     }
 
     #[test]
