@@ -386,7 +386,11 @@ export function sourceAt(t: EditorTitle, at: number): { path: string; at: number
   let offset = 0;
   for (let i = 0; i < parts.length; i++) {
     const p = parts[i];
-    if (at < offset + p.durationSecs || i === parts.length - 1) return { path: p.path, at: p.trimStart + keep(at - offset, p.durationSecs) };
+    if (at < offset + p.durationSecs || i === parts.length - 1) {
+      // A file's very start (a chapter = an episode) is a black frame and the shared opening: start 10 % in.
+      const local = at - offset < 1 ? Math.min(p.durationSecs * 0.1, 300) : at - offset;
+      return { path: p.path, at: p.trimStart + keep(local, p.durationSecs) };
+    }
     offset += p.durationSecs;
   }
   return { path: t.path, at: keep(at, t.durationSecs) };

@@ -140,6 +140,8 @@ describe("sourceAt", () => {
     ];
     const t = title(1, "a", { path: "e1.mp4", durationSecs: 600, parts });
     expect(sourceAt(t, 10)).toEqual({ path: "e1.mp4", at: 10 });
+    expect(sourceAt(t, 0)).toEqual({ path: "e1.mp4", at: 30 });
+    expect(sourceAt(t, 300)).toEqual({ path: "e2.mp4", at: 35 });
     expect(sourceAt(t, 310)).toEqual({ path: "e2.mp4", at: 15 });
     expect(sourceAt(t, 5000)).toEqual({ path: "e2.mp4", at: 280 });
     expect(sourceAt(title(1, "a", { path: "x.mkv", durationSecs: 600 }), 100)).toEqual({ path: "x.mkv", at: 100 });

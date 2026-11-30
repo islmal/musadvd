@@ -1989,7 +1989,10 @@ pub(crate) fn clip_of(titles: &[LayoutTitle], title: u32, start: Option<f64>) ->
     let mut offset = 0.0;
     for (i, (part, dur)) in t.parts.iter().enumerate() {
         if s < offset + dur || i + 1 == t.parts.len() {
-            return ClipSource { start_secs: part.start_secs + keep_inside(s - offset, *dur), ..part.clone() };
+            // A clip at a file's very start (a chapter = an episode) would show its black frame and
+            // the opening every episode shares: start where a title's default clip does, 10 % in.
+            let local = if s - offset < 1.0 { (dur * 0.1).min(300.0) } else { s - offset };
+            return ClipSource { start_secs: part.start_secs + keep_inside(local, *dur), ..part.clone() };
         }
         offset += dur;
     }
@@ -2916,6 +2919,8 @@ mod tests {
             (c.path.to_string_lossy().into_owned(), c.start_secs)
         };
         assert_eq!(at(10.0), ("e1.mp4".into(), 10.0));
+        assert_eq!(at(0.0), ("e1.mp4".into(), 30.0), "an episode start skips the black frame and the opening");
+        assert_eq!(at(300.0), ("e2.mp4".into(), 35.0), "10 % into e2, plus its trim");
         assert_eq!(at(310.0), ("e2.mp4".into(), 15.0), "title time 310 s = 10 s into e2, plus its trim");
         assert_eq!(at(890.0), ("e3.mp4".into(), 275.0), "clamped so the 25 s clip never loops");
         assert_eq!(at(5000.0), ("e3.mp4".into(), 275.0), "past the end stays in the last file");
