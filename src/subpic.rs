@@ -604,6 +604,64 @@ pub fn parse_vobsub_probe(json: &str) -> Result<VobsubProbe, SubpicError> {
     Ok(VobsubProbe { packets, extradata })
 }
 
+/// ffprobe arguments that dump the packets of ALL subtitle streams of `input` in one read
+/// (`-select_streams` takes one specifier only, `s` is the broadest that skips video and audio);
+/// split by stream with [`parse_vobsub_multi_probe`].
+pub fn vobsub_multi_probe_args(input: &Path) -> Vec<std::ffi::OsString> {
+    let mut a: Vec<std::ffi::OsString> = ["-v", "error", "-select_streams", "s"].map(Into::into).to_vec();
+    a.extend(
+        ["-show_entries", "packet=stream_index,pts_time,data:stream=index,extradata:format=start_time", "-show_data", "-of", "json"]
+            .map(Into::into),
+    );
+    a.push(input.as_os_str().to_owned());
+    a
+}
+
+/// Parses the JSON of [`vobsub_multi_probe_args`] into one [`VobsubProbe`] per stream index,
+/// each the same as [`parse_vobsub_probe`] gives for a single-stream dump.
+pub fn parse_vobsub_multi_probe(json: &str) -> Result<std::collections::HashMap<u32, VobsubProbe>, SubpicError> {
+    #[derive(serde::Deserialize)]
+    struct Out {
+        #[serde(default)]
+        packets: Vec<Packet>,
+        #[serde(default)]
+        streams: Vec<Stream>,
+        format: Option<Format>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Packet {
+        stream_index: Option<u32>,
+        pts_time: Option<String>,
+        data: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Stream {
+        index: Option<u32>,
+        extradata: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Format {
+        start_time: Option<String>,
+    }
+    let out: Out = serde_json::from_str(json).map_err(|e| bad(format!("unexpected ffprobe output ({e})")))?;
+    let num = |s: &Option<String>| s.as_deref().and_then(|v| v.parse::<f64>().ok());
+    let start = out.format.as_ref().and_then(|f| num(&f.start_time)).unwrap_or(0.0);
+    let mut map: std::collections::HashMap<u32, VobsubProbe> = std::collections::HashMap::new();
+    for s in &out.streams {
+        if let Some(i) = s.index {
+            map.entry(i).or_default().extradata = s.extradata.as_deref().map(parse_hexdump).unwrap_or_default();
+        }
+    }
+    for p in &out.packets {
+        let (Some(i), Some(t), Some(d)) = (p.stream_index, num(&p.pts_time), p.data.as_deref()) else { continue };
+        let d = parse_hexdump(d);
+        if d.len() > 4 {
+            map.entry(i).or_default().packets.push(((t - start).max(0.0), d));
+        }
+    }
+    Ok(map)
+}
+
 // ---------------------------------------------------------------------------------------------
 // DVD output
 // ---------------------------------------------------------------------------------------------
@@ -1049,6 +1107,22 @@ mod tests {
         assert!((p.packets[0].0 - 2.0).abs() < 1e-9, "relative to the file start");
         assert_eq!(p.packets[0].1, vec![0, 1, 2, 3, 4]);
         assert!(p.extradata.is_empty());
+    }
+
+    #[test]
+    fn multi_stream_probe_splits_by_stream_index() {
+        let json = r#"{"packets":[
+            {"stream_index":3,"pts_time":"2.5","data":"\n00000000: 0001 0203 04"},
+            {"stream_index":5,"pts_time":"3.0","data":"\n00000000: 0a0b 0c0d 0e0f"},
+            {"stream_index":3,"pts_time":"4.5","data":"\n00000000: 0001 0203 05"},
+            {"stream_index":5,"pts_time":"5.0","data":"\n00000000: 01"}],
+            "streams":[{"index":3,"extradata":"\n00000000: 4142"},{"index":5}],"format":{"start_time":"0.5"}}"#;
+        let m = parse_vobsub_multi_probe(json).unwrap();
+        assert_eq!(m[&3].packets.len(), 2);
+        assert!((m[&3].packets[1].0 - 4.0).abs() < 1e-9);
+        assert_eq!(m[&3].extradata, vec![0x41, 0x42]);
+        assert_eq!(m[&5].packets.len(), 1, "short packets are dropped like in the single-stream parser");
+        assert_eq!(m[&5].packets[0].1, vec![0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f]);
     }
 
     #[test]

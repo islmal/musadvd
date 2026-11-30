@@ -767,11 +767,23 @@ pub fn loudnorm_measure_args(info: &MediaInfo, index: u32) -> Vec<OsString> {
 /// Loudness filter per audio track (`None` for silent filler tracks and tracks that cannot be
 /// measured): one measuring run each, the first half of loudnorm's two-pass mode.
 pub async fn measure_loudnorm(tools: &Toolchain, info: &MediaInfo, tracks: &[Option<&AudioStream>]) -> Result<Vec<Option<String>>, ToolError> {
+    // The tracks are independent measuring runs: spawn them all (a title has only a handful),
+    // then collect in track order so the first error in order wins.
+    let handles: Vec<_> = tracks
+        .iter()
+        .map(|track| {
+            track.map(|t| {
+                let tools = tools.clone();
+                let args = loudnorm_measure_args(info, t.index);
+                tokio::spawn(async move { tools.ffmpeg_report(&args).await })
+            })
+        })
+        .collect();
     let mut filters = Vec::new();
-    for track in tracks {
-        filters.push(match track {
-            Some(t) => {
-                let log = tools.ffmpeg_report(&loudnorm_measure_args(info, t.index)).await?;
+    for handle in handles {
+        filters.push(match handle {
+            Some(h) => {
+                let log = h.await.map_err(|e| ToolError::Io { tool: "ffmpeg".into(), error: std::io::Error::other(e) })??;
                 parse_loudnorm_report(&log).map(|l| l.filter())
             }
             None => None,
@@ -802,17 +814,54 @@ pub fn union_crop(rects: &[(u32, u32, u32, u32)], frame: (u32, u32)) -> Crop {
 /// used section, the largest picture of the three. All zero when nothing was detected.
 pub async fn detect_crop(tools: &Toolchain, info: &MediaInfo) -> Result<Crop, ToolError> {
     let v = info.video.as_ref().expect("probed file has video");
-    let mut rects = Vec::new();
-    for frac in [0.25, 0.5, 0.75] {
+    let args = |frac: f64| {
         let at = info.trim_start() + (info.duration_secs * frac - 1.0).max(0.0);
         let mut a: Vec<OsString> = vec!["-ss".into(), format!("{at:.3}").into(), "-t".into(), "2".into(), "-i".into(), info.path.clone().into_os_string()];
         a.extend(["-map".into(), format!("0:{}", v.index).into(), "-an".into(), "-sn".into(), "-vf".into(), "cropdetect=limit=24:round=2:reset=0".into()]);
         a.extend(["-f".into(), "null".into(), NULL_DEVICE.into()]);
-        if let Some(r) = parse_cropdetect(&tools.ffmpeg_report(&a).await?) {
+        a
+    };
+    let (a1, a2, a3) = (args(0.25), args(0.5), args(0.75));
+    // Three short independent probes: run them side by side, errors surface in position order.
+    let (r1, r2, r3) = tokio::join!(tools.ffmpeg_report(&a1), tools.ffmpeg_report(&a2), tools.ffmpeg_report(&a3));
+    let mut rects = Vec::new();
+    for log in [r1?, r2?, r3?] {
+        if let Some(r) = parse_cropdetect(&log) {
             rects.push(r);
         }
     }
     Ok(if rects.is_empty() { Crop::default() } else { union_crop(&rects, (v.width, v.height)) })
+}
+
+/// What decides the outcome of [`Toolchain::probe_gpu_scale`]: the probe is a fixed 320x240 scale of
+/// the first frames of the real source, so only the ffmpeg binary, the backend and the source's
+/// decode properties matter, not the file itself.
+type GpuProbeKey = (PathBuf, String, String, u32, u32, String, Option<String>);
+
+fn gpu_probe_key(ffmpeg: &Path, hw: &str, v: &VideoStream) -> GpuProbeKey {
+    (ffmpeg.to_path_buf(), hw.to_string(), v.codec.clone(), v.width, v.height, v.pix_fmt.clone(), v.profile.clone())
+}
+
+fn gpu_probe_cache() -> &'static std::sync::Mutex<std::collections::HashSet<GpuProbeKey>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<GpuProbeKey>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// [`Toolchain::probe_gpu_scale`] once per distinct source format instead of once per title (a
+/// project has many titles of the same format). Only success is cached: a probe can fail
+/// transiently (several encodes load the GPU at once) and the GUI process lives long, so a failure
+/// is probed again for the next title. The lock is never held across the probe; two racing titles
+/// may both probe, which is harmless.
+async fn probe_gpu_scale_cached(tools: &Toolchain, input: &Path, v: &VideoStream, hw: &str) -> bool {
+    let key = gpu_probe_key(&tools.ffmpeg, hw, v);
+    if gpu_probe_cache().lock().unwrap().contains(&key) {
+        return true;
+    }
+    let ok = tools.probe_gpu_scale(input, hw).await;
+    if ok {
+        gpu_probe_cache().lock().unwrap().insert(key);
+    }
+    ok
 }
 
 /// Peak video rate so that video + all audio stays within the DVD mux rate.
@@ -1310,7 +1359,7 @@ pub async fn run_encode_with_external(
     }
     let gpu_scale = if !job.copy_video {
         if let (Some(hw), Some(v)) = (job.hwaccel, job.info.video.as_ref()) {
-            can_gpu_scale(v, job.video, hw) && tools.probe_gpu_scale(&job.info.path, hw).await
+            can_gpu_scale(v, job.video, hw) && probe_gpu_scale_cached(tools, &job.info.path, v, hw).await
         } else {
             false
         }
@@ -1395,7 +1444,7 @@ pub async fn run_encode_with_external_to_sink(
     }
     let gpu_scale = if !job.copy_video {
         if let (Some(hw), Some(v)) = (job.hwaccel, job.info.video.as_ref()) {
-            can_gpu_scale(v, job.video, hw) && tools.probe_gpu_scale(&job.info.path, hw).await
+            can_gpu_scale(v, job.video, hw) && probe_gpu_scale_cached(tools, &job.info.path, v, hw).await
         } else {
             false
         }
@@ -1970,7 +2019,7 @@ pub async fn run_bd_encode(
     let duration = job.info.duration_secs;
     let gpu_scale = if !job.copy_video {
         if let (Some(hw), Some(v)) = (job.hwaccel, job.info.video.as_ref()) {
-            can_gpu_scale(v, job.video, hw) && tools.probe_gpu_scale(&job.info.path, hw).await
+            can_gpu_scale(v, job.video, hw) && probe_gpu_scale_cached(tools, &job.info.path, v, hw).await
         } else {
             false
         }
@@ -3260,6 +3309,18 @@ mod tests {
         pcm.extend([138u8; 50]);
         pcm.extend([128u8, 255]);
         assert_eq!(waveform_peaks(&pcm), vec![0, 255, 20, 254]);
+    }
+
+    #[test]
+    fn gpu_probe_key_ignores_file_but_not_format() {
+        let ff = Path::new("ffmpeg");
+        let a = video(1920, 1080, 16.0 / 9.0, "progressive");
+        let key = gpu_probe_key(ff, "cuda", &a);
+        assert_eq!(key, gpu_probe_key(ff, "cuda", &a.clone()));
+        assert_ne!(key, gpu_probe_key(ff, "qsv", &a));
+        assert_ne!(key, gpu_probe_key(ff, "cuda", &video(1280, 720, 16.0 / 9.0, "progressive")));
+        gpu_probe_cache().lock().unwrap().insert(key.clone());
+        assert!(gpu_probe_cache().lock().unwrap().contains(&key));
     }
 
     fn video(w: u32, h: u32, dar: f64, field_order: &str) -> VideoStream {

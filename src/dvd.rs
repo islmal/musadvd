@@ -1635,6 +1635,14 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
         for note in notes {
             warn(log, note);
         }
+        // Real DTS-HD MA rates cost a full demux each: only for the used tracks (all of them
+        // when the video copy check subtracts the audio from the file size).
+        let only = (!probe::video_rate_needs_all_audio(&info)).then_some(audio.as_slice());
+        cancellable(cancel, async {
+            probe::measure_dtshd_ma(&tools.ffprobe, &mut info, only).await;
+            Ok::<_, BuildError>(())
+        })
+        .await?;
         let (external_subtitles, ext_notes) = select_external_subtitles(&sel, opts, subtitles.len(), &label)?;
         for note in ext_notes {
             warn(log, note);

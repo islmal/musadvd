@@ -171,10 +171,14 @@ pub fn discovery(media: &MediaInfo, requested: Option<u64>) -> Result<ZeroSource
 pub struct Bin2352Source {
     file: File,
     sectors: u64,
+    /// Reusable raw read buffer of `RAW_RUN` sectors.
+    raw: Vec<u8>,
 }
 
 const RAW: u64 = 2352;
 const RAW_HEADER: u64 = 16;
+/// Raw sectors per file read (about 300 KB).
+const RAW_RUN: usize = 128;
 
 impl Bin2352Source {
     pub fn open(path: &Path) -> io::Result<Self> {
@@ -183,7 +187,7 @@ impl Bin2352Source {
         if len % RAW != 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "Size is not a multiple of 2352 bytes"));
         }
-        Ok(Bin2352Source { file, sectors: len / RAW })
+        Ok(Bin2352Source { file, sectors: len / RAW, raw: vec![0; RAW_RUN * RAW as usize] })
     }
 }
 
@@ -194,15 +198,17 @@ impl SectorSource for Bin2352Source {
 
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> io::Result<()> {
         check(buf);
-        let mut raw = [0u8; RAW as usize];
-        for (i, out) in buf.as_chunks_mut::<S>().0.iter_mut().enumerate() {
-            let at = lba + i as u64;
-            if at >= self.sectors {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "past the end"));
+        if lba.saturating_add((buf.len() / S) as u64) > self.sectors {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "past the end"));
+        }
+        // One seek and one large read per run instead of two syscalls per sector.
+        self.file.seek(SeekFrom::Start(lba * RAW))?;
+        for run in buf.chunks_mut(RAW_RUN * S) {
+            let raw = &mut self.raw[..run.len() / S * RAW as usize];
+            self.file.read_exact(raw)?;
+            for (out, rawsec) in run.as_chunks_mut::<S>().0.iter_mut().zip(raw.as_chunks::<{ RAW as usize }>().0) {
+                out.copy_from_slice(&rawsec[RAW_HEADER as usize..RAW_HEADER as usize + S]);
             }
-            self.file.seek(SeekFrom::Start(at * RAW))?;
-            self.file.read_exact(&mut raw)?;
-            out.copy_from_slice(&raw[RAW_HEADER as usize..RAW_HEADER as usize + S]);
         }
         Ok(())
     }
@@ -533,6 +539,41 @@ mod tests {
         assert!(buf[..S].iter().all(|&b| b == 2) && buf[S..].iter().all(|&b| b == 3));
         std::fs::write(dir.join("bad.bin"), vec![0u8; 2352 + 5]).unwrap();
         assert!(Bin2352Source::open(&dir.join("bad.bin")).is_err());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn bin2352_chunked_reads_and_rewind_match_payloads() {
+        let dir = temp("bin_chunks");
+        let n = RAW_RUN + 5; // crosses the internal run size
+        let mut raw = Vec::new();
+        for i in 0..n {
+            raw.extend([0xAA; 16]);
+            raw.extend((0..S).map(|j| (i * 7 + j) as u8));
+            raw.extend([0xEE; 288]);
+        }
+        std::fs::write(dir.join("a.bin"), &raw).unwrap();
+        let mut src = Bin2352Source::open(&dir.join("a.bin")).unwrap();
+        let want = |i: usize| (0..S).map(|j| (i * 7 + j) as u8).collect::<Vec<u8>>();
+        for chunk in [1usize, 2, 5, RAW_RUN, n] {
+            for pass in 0..2 {
+                // pass 1 starts again from sector 0 after reading to the end
+                let mut at = 0;
+                while at < n {
+                    let c = chunk.min(n - at);
+                    let mut buf = vec![0u8; c * S];
+                    src.read(at as u64, &mut buf).unwrap();
+                    for k in 0..c {
+                        assert_eq!(&buf[k * S..(k + 1) * S], &want(at + k)[..], "chunk {chunk} pass {pass} sector {}", at + k);
+                    }
+                    at += c;
+                }
+            }
+        }
+        let mut one = vec![0u8; S];
+        assert!(src.read(n as u64, &mut one).is_err());
+        let mut two = vec![0u8; 2 * S];
+        assert!(src.read(n as u64 - 1, &mut two).is_err());
         std::fs::remove_dir_all(dir).ok();
     }
 

@@ -484,18 +484,48 @@ pub async fn probe(ffprobe: &Path, path: &Path) -> Result<MediaInfo, ProbeError>
     if !out.status.success() {
         return Err(ProbeError::Failed { path: path.to_path_buf(), status: out.status.to_string() });
     }
-    let mut info = parse_ffprobe_json(path, &String::from_utf8_lossy(&out.stdout))?;
+    let info = parse_ffprobe_json(path, &String::from_utf8_lossy(&out.stdout))?;
     if info.video.is_none() {
         return Err(ProbeError::NoVideo(path.to_path_buf()));
     }
-    // ffprobe reports the lossy core's rate for DTS-HD MA; the disc budget needs the real one.
+    Ok(info)
+}
+
+/// Duration in seconds of `path` from the container header only (no stream or chapter scan).
+pub async fn probe_duration(ffprobe: &Path, path: &Path) -> Result<f64, ProbeError> {
+    let out = crate::tools::tool_command(ffprobe, crate::tools::ProcessPriority::Normal)
+        .args(["-v", "quiet", "-show_entries", "format=duration", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .await
+        .map_err(ProbeError::Io)?;
+    if !out.status.success() {
+        return Err(ProbeError::Failed { path: path.to_path_buf(), status: out.status.to_string() });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(0.0))
+}
+
+/// Replaces the bit rate of DTS-HD MA tracks of `info` with the measured one: ffprobe reports the
+/// lossy core's rate, the disc budget needs the real one. Measuring demuxes the whole file, so
+/// callers do it only for tracks they use: `only` are indices into `info.audio`, or all tracks
+/// when `only` is `None`. Call before trimming (the measurement divides by the full duration).
+pub async fn measure_dtshd_ma(ffprobe: &Path, info: &mut MediaInfo, only: Option<&[usize]>) {
     let duration = info.duration_secs;
-    for a in info.audio.iter_mut().filter(|a| a.codec == "dts" && a.profile.as_deref().is_some_and(|p| p.contains("MA"))) {
-        if let Some(bps) = measure_audio_bps(ffprobe, path, a.index, duration).await {
-            a.bit_rate = Some(bps);
+    let path = info.path.clone();
+    for (i, a) in info.audio.iter_mut().enumerate() {
+        let is_ma = a.codec == "dts" && a.profile.as_deref().is_some_and(|p| p.contains("MA"));
+        if is_ma && only.is_none_or(|o| o.contains(&i)) {
+            if let Some(bps) = measure_audio_bps(ffprobe, &path, a.index, duration).await {
+                a.bit_rate = Some(bps);
+            }
         }
     }
-    Ok(info)
+}
+
+/// Whether `source_video_kbps` falls back to the file size minus every audio track's rate (the
+/// video stream reports none, or the MPEG-2 VBR sentinel), which needs the real rate of all tracks.
+pub fn video_rate_needs_all_audio(info: &MediaInfo) -> bool {
+    info.video.as_ref().is_none_or(|v| v.bit_rate.is_none_or(|b| v.codec == "mpeg2video" && b >= 104_857_200))
 }
 
 /// Average bit/s of audio stream `index` from the sizes of its packets (demuxes the whole file,

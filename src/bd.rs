@@ -352,6 +352,17 @@ async fn prepare_bd_subtitles(tools: &Toolchain, t: &BdTitle, layout: &Layout, w
     if let Some(args) = encoder::extract_subtitle_args(&t.info, &extract, work, &t.stem) {
         tools.ffmpeg(&args, duration, |_| {}).await?;
     }
+    // Several VobSub tracks of one input share a single ffprobe read of the file.
+    let mut vobsub_dumps = if extract.iter().filter(|(_, s)| s.codec == "dvd_subtitle").count() >= 2 {
+        let json = tools.ffprobe_output(&subpic::vobsub_multi_probe_args(&t.info.path)).await?;
+        let failed = |e: String| ToolError::Failed { tool: "VobSub-zu-PGS".into(), status: String::new(), log: e };
+        tokio::task::spawn_blocking(move || subpic::parse_vobsub_multi_probe(&json))
+            .await
+            .map_err(|e| failed(e.to_string()))?
+            .map_err(|e| failed(e.to_string()))?
+    } else {
+        Default::default()
+    };
     // Text cues and nonstandard bitmap subtitles become PGS on the title's HD canvas.
     for &(k, s) in &extract {
         if sub_track(s).kind == SubKind::Text {
@@ -364,7 +375,10 @@ async fn prepare_bd_subtitles(tools: &Toolchain, t: &BdTitle, layout: &Layout, w
             std::fs::write(&sup, crate::pgs::build_sup(&cues, &crate::textsub::Canvas::hd(w, h).with_style(st), t.rate.fps)).at(&sup)?;
         } else if matches!(s.codec.as_str(), "dvd_subtitle" | "dvb_subtitle" | "xsub") {
             let sup = work.join(encoder::subtitle_file(&t.stem, k, SUB_EXT));
-            let json = if s.codec == "dvd_subtitle" {
+            let shared = vobsub_dumps.remove(&s.index).filter(|_| s.codec == "dvd_subtitle");
+            let json = if shared.is_some() {
+                String::new()
+            } else if s.codec == "dvd_subtitle" {
                 tools.ffprobe_output(&subpic::vobsub_probe_args(&t.info.path, s.index)).await?
             } else {
                 let temp_vob = work.join(format!("{}_temp_sub_{}.vob", t.stem, k));
@@ -384,7 +398,10 @@ async fn prepare_bd_subtitles(tools: &Toolchain, t: &BdTitle, layout: &Layout, w
             let fps = t.rate.fps;
             let canvas_size = (w, h);
             let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, subpic::SubpicError> {
-                let mut probe = subpic::parse_vobsub_probe(&json)?;
+                let mut probe = match shared {
+                    Some(p) => p,
+                    None => subpic::parse_vobsub_probe(&json)?,
+                };
                 if let Some(tr) = trim {
                     probe = probe.trimmed(tr.start, tr.end);
                 }
@@ -506,7 +523,7 @@ async fn encode_bd_title(
     progress.report(1.0);
 
     let mkv = work.join(job.mkv());
-    let real = probe::probe(&tools.ffprobe, &mkv).await?.duration_secs;
+    let real = probe::probe_duration(&tools.ffprobe, &mkv).await?;
     if real <= 0.0 {
         return Err(BuildError::Internal(format!("{}: ffprobe reports no duration", mkv.display())));
     }
@@ -861,6 +878,14 @@ pub async fn build_bd(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send)) 
         for note in notes {
             warn(log, note);
         }
+        // Real DTS-HD MA rates cost a full demux each: only for the used tracks (all of them
+        // when the video copy check subtracts the audio from the file size).
+        let only = (!probe::video_rate_needs_all_audio(&info)).then_some(audio.as_slice());
+        cancellable(cancel, async {
+            probe::measure_dtshd_ma(&tools.ffprobe, &mut info, only).await;
+            Ok::<_, BuildError>(())
+        })
+        .await?;
         apply_selection(&mut info, &sel, &label)?;
         if info.video.as_ref().is_some_and(|v| v.crop.is_some()) && subs.iter().any(|&s| info.subtitles[s].kind == SubtitleKind::Bitmap) {
             warn(log, tf!(opts.ui_lang, "bd_pgs_crop_warn", label = label));

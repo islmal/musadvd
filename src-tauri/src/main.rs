@@ -301,7 +301,9 @@ fn dvd_copy_verdicts(info: &probe::MediaInfo) -> DvdCopyVerdicts {
 async fn probe_file(state: State<'_, AppState>, path: String) -> Result<VideoMetadata, String> {
     let tools = toolchain(&state).await?;
     let p = PathBuf::from(&path);
-    let info = probe::probe(&tools.ffprobe, &p).await.map_err(|e| e.to_string())?;
+    let mut info = probe::probe(&tools.ffprobe, &p).await.map_err(|e| e.to_string())?;
+    // Size estimates and copy verdicts use every track's real rate (lossless DTS-HD MA included).
+    probe::measure_dtshd_ma(&tools.ffprobe, &mut info, None).await;
     let settings = state.settings();
     let label_mode = TrackLabelMode::from_setting(&settings.track_label_mode);
     let ui = UiLang::from_setting(&settings.ui_language);
@@ -422,7 +424,8 @@ async fn scan_bd_copy(state: State<'_, AppState>, path: String, disc: DiscType, 
         .or_else(|| musadvd::bd::BdRate::from_name(&rate, musadvd::author::Resolution::Hd720))
         .ok_or_else(|| format!("unknown Blu-ray frame rate {rate}"))?;
     let tools = toolchain(&state).await?;
-    let info = probe::probe(&tools.ffprobe, Path::new(&path)).await.map_err(|e| e.to_string())?;
+    let mut info = probe::probe(&tools.ffprobe, Path::new(&path)).await.map_err(|e| e.to_string())?;
+    probe::measure_dtshd_ma(&tools.ffprobe, &mut info, None).await;
     let v = info.video.as_ref().ok_or("no video stream")?;
     let limits = disc.limits();
     let vbv = (u64::from(limits.vbv_maxrate_kbps) * 1000, u64::from(limits.vbv_bufsize_kbit) * 1000);

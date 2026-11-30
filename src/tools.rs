@@ -712,6 +712,47 @@ impl Toolchain {
         encoder: Option<BdEncoder>,
     ) -> (Option<&'static str>, Option<String>) {
         let paired = encoder.filter(|e| e.is_hw());
+        // Episodes of one project mostly share codec/resolution: reuse the verdict instead of
+        // re-running up to three 30 s ffmpeg probes per title.
+        let key = match self.video_stream_signature(input).await {
+            Some(sig) => {
+                let hws = hwaccel_candidates(mode).join(",");
+                Some(format!("{}|{hws}|{}|{sig}", self.ffmpeg.display(), paired.map_or("", |e| e.codec())))
+            }
+            None => None,
+        };
+        if let Some(hit) = key.as_ref().and_then(|k| hwaccel_cache_get(k)) {
+            return hit;
+        }
+        let result = self.probe_hwaccel_uncached(input, mode, paired).await;
+        // Only working verdicts: a failure can be transient (GPU busy, out of sessions during
+        // parallel encodes) and caching it would pin the whole session to CPU decode.
+        if let (Some(k), Some(_)) = (key, result.0) {
+            hwaccel_cache_put(k, result.clone());
+        }
+        result
+    }
+
+    /// `codec,width,height,pix_fmt,profile` of the first video stream; `None` when ffprobe fails
+    /// (the caller then skips the cache).
+    async fn video_stream_signature(&self, input: &Path) -> Option<String> {
+        let mut cmd = self.command(&self.ffprobe);
+        cmd.args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name,width,height,pix_fmt,profile", "-of", "csv=p=0"])
+            .arg(input)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let out = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output()).await.ok()?.ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+        (out.status.success() && line.contains(',')).then(|| line.to_string())
+    }
+
+    async fn probe_hwaccel_uncached(
+        &self,
+        input: &Path,
+        mode: HwAccelMode,
+        paired: Option<BdEncoder>,
+    ) -> (Option<&'static str>, Option<String>) {
         let mut last_err = None;
         for &hw in hwaccel_candidates(mode) {
             match self.try_hwaccel_probe(input, hw, paired).await {
@@ -948,6 +989,25 @@ pub async fn common_hwaccel<'a>(
     common.flatten()
 }
 
+type HwProbeResult = (Option<&'static str>, Option<String>);
+
+/// Process-wide hwaccel verdicts (successes only; see `probe_hwaccel_for`). Never held across an await, so a
+/// race just probes twice.
+fn hwaccel_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, HwProbeResult>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, HwProbeResult>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn hwaccel_cache_get(key: &str) -> Option<HwProbeResult> {
+    hwaccel_cache().lock().ok()?.get(key).cloned()
+}
+
+fn hwaccel_cache_put(key: String, value: HwProbeResult) {
+    if let Ok(mut m) = hwaccel_cache().lock() {
+        m.insert(key, value);
+    }
+}
+
 /// True when a hwaccel probe log reports a failure. Demuxer lines (`[in#0 …]`, e.g. "UDTA
 /// parsing failed" on MP4s with broken metadata) say nothing about the GPU decoder.
 fn hwaccel_log_failed(log: &str) -> bool {
@@ -1031,6 +1091,20 @@ mod tests {
         let qsv = "[D3D11VA @ 000001e8376e35c0] Failed to find d3d11va adapter by vendor id 0x8086\nDevice creation failed: -1313558101.\n";
         assert!(hwaccel_log_failed(qsv));
         assert!(hwaccel_log_failed("[h264 @ 0x1] Error while decoding stream #0:0"));
+    }
+
+    #[test]
+    fn hwaccel_cache_hit_skips_probe() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        // Nonexistent ffmpeg: any real probe would yield (None, Some(..)); a hit returns the seed.
+        let tools = Toolchain { ffmpeg: PathBuf::from("cx_cache_test_ffmpeg"), ffprobe: PathBuf::from("cx_cache_test_ffprobe"), priority: ProcessPriority::Normal, notes: Vec::new() };
+        let key = format!("cx_cache_test_ffmpeg|{}||h264,1920,1080,yuv420p,High", hwaccel_candidates(HwAccelMode::Amd).join(","));
+        assert!(hwaccel_cache_get(&key).is_none());
+        hwaccel_cache_put(key.clone(), (Some("cuda"), None));
+        assert_eq!(hwaccel_cache_get(&key), Some((Some("cuda"), None)));
+        // A failed probe (None) is never stored by probe_hwaccel_for; only the Some branch calls put.
+        // ffprobe is missing here, so no signature is derived and the cache is bypassed.
+        assert_eq!(rt.block_on(tools.video_stream_signature(Path::new("x.mkv"))), None);
     }
 
     #[test]
