@@ -1080,7 +1080,9 @@ fn probe_hwaccel_args(input: &Path, hw: &str, encoder: Option<BdEncoder>) -> Vec
 pub fn hwaccel_candidates(mode: HwAccelMode) -> &'static [&'static str] {
     if cfg!(windows) {
         match mode {
-            HwAccelMode::Nvidia => &["d3d11va", "cuda", "qsv"],
+            // CUDA first: it enables scale_cuda, so 1080p frames are shrunk on the GPU instead of
+            // copied out and scaled on the CPU (measured: ~10x less CPU per frame than d3d11va).
+            HwAccelMode::Nvidia => &["cuda", "d3d11va", "qsv"],
             HwAccelMode::Amd => &["d3d11va", "qsv", "cuda"],
             HwAccelMode::Intel => &["qsv", "d3d11va", "cuda"],
             HwAccelMode::None => &["d3d11va", "cuda", "qsv"],
@@ -1164,7 +1166,7 @@ mod tests {
     #[test]
     fn hwaccel_lists() {
         if cfg!(windows) {
-            assert_eq!(hwaccel_candidates(HwAccelMode::Nvidia), ["d3d11va", "cuda", "qsv"]);
+            assert_eq!(hwaccel_candidates(HwAccelMode::Nvidia), ["cuda", "d3d11va", "qsv"]);
             assert_eq!(hwaccel_candidates(HwAccelMode::Amd), ["d3d11va", "qsv", "cuda"]);
             assert_eq!(hwaccel_candidates(HwAccelMode::Intel), ["qsv", "d3d11va", "cuda"]);
             assert_eq!(hwaccel_candidates(HwAccelMode::None), ["d3d11va", "cuda", "qsv"]);
