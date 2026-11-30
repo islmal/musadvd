@@ -7,9 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-11-30
+
 ### Added
 
 - **Placeholder subtitle tracks**: PGS tracks that a Blu-ray only carries as regional placeholders (at most 2 pictures or under 10 KB, read from MKV statistics tags or counted in external `.sup` files) are marked "Empty" and no longer selected automatically; they can still be ticked by hand.
+
+### Fixed
+
+- **Portable self-update**: a file swap refused by a virus scanner (common for the freshly extracted `ffmpeg.exe`) is retried, and a swap that still fails is rolled back, so the old install keeps working instead of missing a file.
+- Blu-ray muxing no longer stalls when an audio track runs about 10 s behind the video; ffmpeg output that is not valid UTF-8 no longer breaks progress reading.
+
+### Performance
+
+- **NVIDIA GPUs** decode through CUDA instead of d3d11va on Windows and scale on the GPU (about 35 % faster decode and scale in a 1080p test, a tenth of the CPU time).
+- Probing measures DTS-HD MA bit rates in parallel; subtitle preparation, PGS cue rendering and loudness measurement run concurrently or in fewer passes; large menu sources are decoded once.
+- The GUI keeps layout checks and Burn Studio drive lookups off the UI thread.
 
 ## [1.7.0] - 2026-11-30
 
