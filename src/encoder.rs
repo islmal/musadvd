@@ -3388,7 +3388,7 @@ mod tests {
                 AudioStream { index: 1, codec: "eac3".into(), channels: 6, channel_layout: "5.1".into(), language: Some("ger".into()), title: None, default: true, bit_rate: None, sample_rate: None, profile: None, bits_per_raw_sample: None },
                 AudioStream { index: 2, codec: "aac".into(), channels: 2, channel_layout: "stereo".into(), language: None, title: None, default: false, bit_rate: None, sample_rate: None, profile: None, bits_per_raw_sample: None },
             ],
-            subtitles: vec![SubtitleStream { index: 3, codec: "subrip".into(), kind: SubtitleKind::Text, language: None, title: None, forced: false, width: None, height: None }],
+            subtitles: vec![SubtitleStream { index: 3, codec: "subrip".into(), kind: SubtitleKind::Text, language: None, title: None, forced: false, width: None, height: None, placeholder: false }],
             chapters: vec![],
             trim: None, audio_names: Default::default(),
         };
@@ -3986,7 +3986,7 @@ mod tests {
 
     #[test]
     fn subtitle_extraction_by_track() {
-        let sub = |index, codec: &str, kind| SubtitleStream { index, codec: codec.into(), kind, language: None, title: None, forced: false, width: None, height: None };
+        let sub = |index, codec: &str, kind| SubtitleStream { index, codec: codec.into(), kind, language: None, title: None, forced: false, width: None, height: None, placeholder: false };
         let text = sub(3, "subrip", SubtitleKind::Text);
         let pgs = sub(4, "hdmv_pgs_subtitle", SubtitleKind::Bitmap);
         let vob = sub(5, "dvd_subtitle", SubtitleKind::Bitmap);
@@ -4274,7 +4274,7 @@ mod tests {
         // Subtitle extraction reads the same section.
         let mut with_sub = info.clone();
         with_sub.subtitles =
-            vec![SubtitleStream { index: 3, codec: "subrip".into(), kind: SubtitleKind::Text, language: None, title: None, forced: false, width: None, height: None }];
+            vec![SubtitleStream { index: 3, codec: "subrip".into(), kind: SubtitleKind::Text, language: None, title: None, forced: false, width: None, height: None, placeholder: false }];
         let sub = strings(extract_subtitle_args(&with_sub, &[(0, &with_sub.subtitles[0])], Path::new("w"), "t").unwrap());
         assert!(sub.starts_with("-y -ss 10.000 -to 40.000 -i in.mkv -map 0:3"), "{sub}");
     }

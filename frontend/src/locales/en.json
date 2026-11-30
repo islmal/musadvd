@@ -1350,6 +1350,8 @@
  "main.extSubLangTitle": "ISO language code (e.g. eng, deu, fre)",
  "main.extSubTitlePlaceholder": "Title / tag (optional)",
  "main.extSubForced": "Forced",
+ "main.placeholderSub": "Empty",
+ "main.placeholderSubTitle": "Placeholder track (at most 2 subtitle pictures or under 10 KB), not selected automatically",
  "main.extSubRemove": "Remove external subtitle",
  "main.extSubAdded": "External subtitle added: {name}",
  "main.extSubAlreadyAdded": "External subtitle is already attached: {name}",

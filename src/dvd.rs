@@ -1508,9 +1508,11 @@ pub(crate) fn select_streams(info: &MediaInfo, sel: &StreamSelection, opts: &Bui
         for (n, s) in info.subtitles.iter().enumerate() {
             let wanted = match &sel.subtitles {
                 Some(chosen) => chosen.contains(&s.index),
+                // Placeholder tracks only go onto the disc when picked explicitly.
                 None => {
-                    opts.subtitle_langs.is_empty()
-                        || opts.subtitle_langs.iter().any(|l| language_matches(l, s.language.as_deref()))
+                    !s.placeholder
+                        && (opts.subtitle_langs.is_empty()
+                            || opts.subtitle_langs.iter().any(|l| language_matches(l, s.language.as_deref())))
                 }
             };
             if !wanted {
@@ -3232,6 +3234,7 @@ mod tests {
             forced: false,
             width: None,
             height: None,
+            placeholder: false,
         };
         let mut src = info(60.0, vec![]);
         src.audio = vec![a(1, "eng"), a(2, "ger"), a(3, "fra")];
@@ -3411,6 +3414,7 @@ mod tests {
             forced: false,
             width: None,
             height: None,
+            placeholder: false,
         }];
         let mut plan = TitlePlan {
             info: src,

@@ -240,6 +240,16 @@ pub fn build_sup(cues: &[Cue], canvas: &Canvas, fps: (u32, u32)) -> Vec<u8> {
     build_sup_from_pictures(&pictures, canvas.size, fps)
 }
 
+/// Number of display sets (END segments) in a `.sup` stream; stops at the first malformed segment.
+pub fn display_set_count(sup: &[u8]) -> u64 {
+    let (mut pos, mut n) = (0, 0);
+    while pos + 13 <= sup.len() && &sup[pos..pos + 2] == b"PG" {
+        n += u64::from(sup[pos + 10] == 0x80);
+        pos += 13 + u16::from_be_bytes([sup[pos + 11], sup[pos + 12]]) as usize;
+    }
+    n
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,5 +429,18 @@ mod tests {
         let decoded = crate::subpic::decode_pgs(&sup).unwrap();
         assert_eq!(decoded.pictures.len(), 1);
         assert!((decoded.pictures[0].end - 2.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn blank_single_frame_track_is_a_placeholder() {
+        let blank = crate::subpic::empty_pgs(1920, 1080, (24000, 1001));
+        assert_eq!(display_set_count(&blank), 1);
+        assert!(crate::probe::is_placeholder_pgs(Some(display_set_count(&blank)), Some(blank.len() as u64)));
+
+        let cues: Vec<Cue> = (0..3).map(|i| cue(1.0 + i as f64 * 2.0, 2.0 + i as f64 * 2.0, &["Hello"])).collect();
+        let real = build_sup(&cues, &Canvas::hd(1920, 1080), (24000, 1001));
+        assert_eq!(display_set_count(&real), 6);
+        assert!(!crate::probe::is_placeholder_pgs(Some(display_set_count(&real)), None));
+        assert!(!crate::probe::is_placeholder_pgs(None, None), "unknown counts never flag a track");
     }
 }
