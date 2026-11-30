@@ -1,6 +1,6 @@
 //! The burn flow shared by GUI and CLI (`burner::burn_video_ts`) against fake burners: the image
 //! streamed into a backend that burns sources (no `.iso` written, verify re-reads the same bytes),
-//! and the image-file fallback for one that cannot (`FakeBurner`): image creation, layer break
+//! and the image-file path for one that cannot (`FakeBurner`): image creation, layer break
 //! hand-over, image clean-up, cancel and error paths, remaining time.
 //! Plus the CLI `burn` error paths, which stop before anything is written.
 //! Builds a small real DVD once; skipped (with a message) when tools/templates are missing.
@@ -92,8 +92,8 @@ struct Seen {
     iso_size: u64,
 }
 
-/// Burns image files only: `burn_source` is the trait default ("not supported"), so
-/// `burn_video_ts` falls back to writing an `.iso` for it.
+/// Burns image files only: `burns_sources()` is the trait default (false), so
+/// `burn_video_ts` writes an `.iso` for it.
 struct FakeBurner {
     mode: Mode,
     seen: Mutex<Option<Seen>>,
@@ -236,6 +236,10 @@ impl OpticalBurner for StreamBurner {
         _tx: Sender<BurnProgress>,
     ) -> Result<(), BurnError> {
         panic!("a backend that burns sources gets no image file");
+    }
+
+    fn burns_sources(&self) -> bool {
+        true
     }
 
     fn burn_source(
@@ -506,7 +510,7 @@ fn blu_ray_image_reaches_the_burner_without_layer_break() {
     assert!(!outcome.dual_layer && outcome.iso.is_none());
     no_image_left(&iso);
 
-    // `FakeBurner` cannot burn sources: the image-file fallback.
+    // `FakeBurner` does not burn sources: the image-file path.
     let seen = burner.seen().expect("burn_iso was called");
     let planned = udf250::plan_bd_image(bd_fixture().parent().unwrap(), "BRENNTEST").unwrap();
     assert_eq!(seen.iso_size, planned.size_bytes(), "the burner got the complete UDF 2.50 image");
@@ -686,6 +690,57 @@ fn streamed_failure_and_cancel_leave_no_file() {
     })
     .unwrap_err();
     assert!(matches!(err, BurnError::Cancelled), "{err}");
+    dir_is_empty(&dir);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Refuses the medium before writing, like a backend that finds a non-blank disc.
+struct WrongDiscBurner;
+
+impl OpticalBurner for WrongDiscBurner {
+    fn list_drives(&self) -> Result<Vec<DriveInfo>, BurnError> {
+        Ok(Vec::new())
+    }
+
+    fn probe_media(&self, _drive_id: &str) -> Result<MediaInfo, BurnError> {
+        Ok(MediaInfo::none())
+    }
+
+    fn burn_iso(
+        &self,
+        _drive_id: &str,
+        _iso_path: &Path,
+        _speed: WriteSpeed,
+        _options: &BurnOptions,
+        _cancel: &AtomicBool,
+        _tx: Sender<BurnProgress>,
+    ) -> Result<(), BurnError> {
+        panic!("a wrong disc must not cost an image file");
+    }
+
+    fn burns_sources(&self) -> bool {
+        true
+    }
+
+    fn burn_source(
+        &self,
+        _drive_id: &str,
+        _source: Box<dyn SectorSource>,
+        _speed: WriteSpeed,
+        _options: &BurnOptions,
+        _cancel: &AtomicBool,
+        _tx: Sender<BurnProgress>,
+    ) -> Result<(), BurnError> {
+        Err(BurnError::Unsupported("the DVD+R is not blank".into()))
+    }
+}
+
+#[test]
+fn unsupported_from_a_streamed_burn_is_final() {
+    let dir = scratch("bd_stream_unsupported");
+    let iso = dir.join("disc.iso");
+    let err = burn_video_ts(&WrongDiscBurner, &bd_job(iso.clone()), &AtomicBool::new(false), |_| {}).unwrap_err();
+    assert!(matches!(&err, BurnError::Unsupported(m) if m == "the DVD+R is not blank"), "{err}");
     dir_is_empty(&dir);
     std::fs::remove_dir_all(&dir).ok();
 }

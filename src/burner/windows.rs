@@ -720,6 +720,10 @@ impl OpticalBurner for ImapiBurner {
         )
     }
 
+    fn burns_sources(&self) -> bool {
+        true
+    }
+
     fn burn_source(
         &self,
         drive_id: &str,

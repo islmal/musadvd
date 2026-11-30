@@ -561,6 +561,11 @@ pub trait OpticalBurner: Send + Sync {
         progress_tx: Sender<BurnProgress>,
     ) -> Result<(), BurnError>;
 
+    /// Whether `burn_source` is really implemented (else `burn_video_ts` writes an image file).
+    fn burns_sources(&self) -> bool {
+        false
+    }
+
     /// Burns the sectors of `source` (an image that is built on the fly, zeros, a `.bin`) through
     /// a ring buffer of `options.ring_mib`. Verification re-reads the source, so it needs a
     /// rewindable one. Backends that can only burn files report "not supported".
@@ -733,16 +738,13 @@ pub fn burn_video_ts(
     const IMAGE: &str = "Building disc image …";
     emit(BurnProgress::new(BurnPhase::Preparing, 0.0, IMAGE));
     // No image file unless it is to be kept: saves a full image write and read.
-    let streamed = if job.keep_iso || cancel.load(Ordering::SeqCst) {
+    let streamed = if job.keep_iso || !burner.burns_sources() || cancel.load(Ordering::SeqCst) {
         None
     } else {
         let options = BurnOptions { layer_break: stream_layer_break, ..job.options.clone() };
         let source = Box::new(ImageStream { image: std::sync::Arc::new(image), ts: udf::Timestamp::now(), stream: None });
-        match burn_with_progress(&mut emit, |tx| burner.burn_source(&job.drive_id, source, job.speed, &options, cancel, tx)) {
-            // Backends report this before writing anything (files only, or the medium): the image file path decides.
-            Err(BurnError::Unsupported(_)) if !cancel.load(Ordering::SeqCst) => None,
-            result => Some(result),
-        }
+        // Every error is final (a wrong disc would only fail again after a multi-GB image file).
+        Some(burn_with_progress(&mut emit, |tx| burner.burn_source(&job.drive_id, source, job.speed, &options, cancel, tx)))
     };
     let mut image_written = false;
     let result = match streamed {

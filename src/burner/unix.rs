@@ -53,6 +53,10 @@ impl OpticalBurner for SgIoBurner {
         self.burn_source(drive_id, source, speed, options, cancel, progress_tx)
     }
 
+    fn burns_sources(&self) -> bool {
+        cfg!(target_os = "linux")
+    }
+
     fn burn_source(
         &self,
         drive_id: &str,
