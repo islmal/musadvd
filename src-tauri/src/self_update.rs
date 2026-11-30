@@ -56,27 +56,72 @@ fn is_sha256_hex(s: &str) -> bool {
 /// Moves every file below `src` over the same relative path in `dst`. With `keep_old`
 /// (Windows) an existing file is first renamed to `<name>.old`, because a running exe can be
 /// renamed but not overwritten; on Linux rename-over is safe for running binaries.
+/// On failure every finished step is undone, so the install keeps working with its old files
+/// (a half-swapped folder can miss `musadvd-gui.exe` or `bin/ffmpeg.exe` under its real name).
 fn swap_tree(src: &Path, dst: &Path, keep_old: bool) -> io::Result<()> {
+    let mut done = Vec::new();
+    let result = swap_into(src, dst, keep_old, &mut done);
+    if result.is_err() {
+        for step in done.iter().rev() {
+            if step.moved_new && !step.existed {
+                let _ = fs::remove_file(&step.to);
+            }
+            if let Some(old) = &step.old {
+                let _ = fs::remove_file(&step.to);
+                let _ = rename_retry(old, &step.to);
+            }
+        }
+    }
+    result
+}
+
+/// One replaced file: where it went (`old`), and whether the new file reached `to`.
+struct SwapStep {
+    to: PathBuf,
+    old: Option<PathBuf>,
+    existed: bool,
+    moved_new: bool,
+}
+
+fn swap_into(src: &Path, dst: &Path, keep_old: bool, done: &mut Vec<SwapStep>) -> io::Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let from = entry.path();
         let to = dst.join(entry.file_name());
         if entry.file_type()?.is_dir() {
-            swap_tree(&from, &to, keep_old)?;
+            swap_into(&from, &to, keep_old, done)?;
             continue;
         }
-        if keep_old && to.exists() {
+        let existed = to.exists();
+        done.push(SwapStep { to: to.clone(), old: None, existed, moved_new: false });
+        if keep_old && existed {
             let mut old = to.clone().into_os_string();
             old.push(".old");
             let old = PathBuf::from(old);
             let _ = fs::remove_file(&old);
-            fs::rename(&to, &old)?;
+            rename_retry(&to, &old)?;
+            done.last_mut().expect("just pushed").old = Some(old);
         }
-        fs::rename(&from, &to)
-            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", to.display())))?;
+        rename_retry(&from, &to).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", to.display())))?;
+        done.last_mut().expect("just pushed").moved_new = true;
     }
     Ok(())
+}
+
+/// `fs::rename`, retried for a few seconds on Windows errors that clear up by themselves (a virus
+/// scanner checking the freshly extracted exe: access denied, sharing or lock violation).
+fn rename_retry(from: &Path, to: &Path) -> io::Result<()> {
+    let mut attempt = 0;
+    loop {
+        match fs::rename(from, to) {
+            Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33)) && attempt < 20 => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            r => return r,
+        }
+    }
 }
 
 /// Non-recursive: a portable folder may hold user files ending in `.old`.
@@ -372,6 +417,27 @@ mod tests {
         assert!(parse_digest("sha256:zz").is_none());
         assert_eq!(parse_sha_file(&format!("{h}  file.zip\n")).unwrap(), "a".repeat(64));
         assert!(parse_sha_file("nothex file").is_none());
+    }
+
+    /// A swap that fails part-way restores the installed files: a folder in the update where the
+    /// install has a file fails whichever entry comes first, so the test does not depend on order.
+    #[test]
+    fn failed_swap_restores_the_install() {
+        let base = std::env::temp_dir().join(format!("musadvd-swapfail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        fs::create_dir_all(src.join("bin")).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("a.exe"), "new").unwrap();
+        fs::write(src.join("new.dll"), "new").unwrap();
+        fs::write(src.join("bin/b.exe"), "newb").unwrap();
+        fs::write(dst.join("a.exe"), "old").unwrap();
+        fs::write(dst.join("bin"), "a file, not a folder").unwrap();
+        assert!(swap_tree(&src, &dst, true).is_err());
+        assert_eq!(fs::read_to_string(dst.join("a.exe")).unwrap(), "old");
+        assert!(!dst.join("a.exe.old").exists() && !dst.join("new.dll").exists());
+        assert_eq!(fs::read_to_string(dst.join("bin")).unwrap(), "a file, not a folder");
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
