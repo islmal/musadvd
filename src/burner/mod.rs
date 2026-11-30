@@ -649,9 +649,57 @@ pub struct BurnOutcome {
     pub iso: Option<PathBuf>,
 }
 
-/// Writes the disc image of `job.video_ts`, burns it with `burner` (DVD: layer break from the
-/// image plan; BD: UDF 2.50 image, no layer break) and removes the image unless it is to be kept
-/// after success. `cancel` stops image writing and burning ([`BurnError::Cancelled`]).
+/// The planned disc image built on the fly; a read of sector 0 after the first pass builds it
+/// again, so a verify pass compares against the same bytes (fixed plan and timestamp) without an
+/// `.iso` on disk. Reports no ring of its own, so every backend puts it behind its own ring
+/// buffer and hands it back for the verify pass.
+struct ImageStream {
+    image: std::sync::Arc<builder::BuiltImage>,
+    ts: udf::Timestamp,
+    stream: Option<source::StreamSource>,
+}
+
+impl source::SectorSource for ImageStream {
+    fn sectors(&self) -> u64 {
+        self.image.total_sectors() as u64
+    }
+
+    fn read(&mut self, lba: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        if lba == 0 {
+            self.stream = None; // (re)start; dropping a running stream stops its builder
+        }
+        let (image, ts, sectors) = (self.image.clone(), self.ts, self.image.total_sectors() as u64);
+        // Cancel reaches the builder through the ring: dropping the stream fails its next write.
+        let stream = self.stream.get_or_insert_with(|| {
+            source::StreamSource::spawn(sectors, 8 << 20, 0, 0, move |sink| {
+                image.write_to(sink, Path::new("<stream>"), &ts, &AtomicBool::new(false), |_| {}).map_err(|e| e.to_string())
+            })
+        });
+        let read = source::SectorSource::read(stream, lba, buf);
+        read.map_err(|e| match self.stream.take().map(source::StreamSource::finish) {
+            // The builder's own error explains a short stream better than the ring's.
+            Some(Err(why)) => std::io::Error::other(why),
+            _ => e,
+        })
+    }
+}
+
+/// Runs `burn` while a thread forwards its progress to `emit`.
+fn burn_with_progress(
+    emit: &mut (impl FnMut(BurnProgress) + Send),
+    burn: impl FnOnce(Sender<BurnProgress>) -> Result<(), BurnError>,
+) -> Result<(), BurnError> {
+    let (tx, rx) = std::sync::mpsc::channel::<BurnProgress>();
+    std::thread::scope(|scope| {
+        scope.spawn(|| rx.into_iter().for_each(emit));
+        burn(tx)
+    })
+}
+
+/// Burns the disc image of `job.video_ts` with `burner` (DVD: layer break from the image plan;
+/// BD: UDF 2.50 image, no layer break). Without `keep_iso` the image is built on the fly while
+/// burning; a backend that cannot burn sources gets an image file instead, removed unless it is
+/// to be kept after success. `cancel` stops image writing and burning ([`BurnError::Cancelled`]).
 pub fn burn_video_ts(
     burner: &dyn OpticalBurner,
     job: &BurnJob,
@@ -661,15 +709,18 @@ pub fn burn_video_ts(
     let bluray = is_bdmv_folder(&job.video_ts);
     let label = sanitize_volume_label(&job.label);
     let on_dvd = bluray && job.media_type.is_some_and(|m| !m.is_bd());
-    let (image_bytes, dual_layer) = if bluray {
+    // Planned once with the label the image gets; the streamed burn writes exactly this plan.
+    let (image, stream_layer_break, dual_layer) = if bluray {
         let plan = udf250::plan_bd_image(bd_image_root(&job.video_ts), &label).map_err(|e| BurnError::Image(e.to_string()))?;
         let sectors = plan.total_sectors as u64;
-        (plan.size_bytes() as f64, if on_dvd { sectors > DVD5_SECTORS } else { udf250::is_dual_layer(sectors) })
+        (builder::BuiltImage::Bd(plan), None, if on_dvd { sectors > DVD5_SECTORS } else { udf250::is_dual_layer(sectors) })
     } else {
         let planned =
-            layerbreak::plan_disc(&job.video_ts, &job.label, job.capacities).map_err(|e| BurnError::Image(e.to_string()))?;
-        (planned.image.size_bytes() as f64, planned.layer_break.is_some())
+            layerbreak::plan_disc(&job.video_ts, &label, job.capacities).map_err(|e| BurnError::Image(e.to_string()))?;
+        let layer_break = planned.layer_break.map(|l| l.l0_sectors);
+        (builder::BuiltImage::Udf(planned.image), layer_break, layer_break.is_some())
     };
+    let image_bytes = image.total_sectors() as f64 * udf::SECTOR as f64;
     let medium = if bluray && !on_dvd { Medium::Bd } else { Medium::Dvd };
     let media_type = job.media_type.unwrap_or(if bluray { MediaType::Bd25 } else { MediaType::Dvd5 });
     let x = speed_x(job.speed, &job.media_speeds, media_type);
@@ -681,36 +732,50 @@ pub fn burn_video_ts(
     };
     const IMAGE: &str = "Building disc image …";
     emit(BurnProgress::new(BurnPhase::Preparing, 0.0, IMAGE));
-    let mut last = -1.0;
-    let mut on_progress = |f: f64| {
-        if f - last >= 0.01 || f >= 1.0 {
-            last = f;
-            emit(BurnProgress::new(BurnPhase::Preparing, f, IMAGE));
-        }
-    };
-    // The layer break (DVD only) of the written image.
-    let image: Result<Option<u32>, BurnError> = if bluray {
-        udf250::create_bd_image(bd_image_root(&job.video_ts), &job.iso, &label, cancel, &mut on_progress)
-            .map(|_| None)
-            .map_err(|e| BurnError::Image(e.to_string()))
+    // No image file unless it is to be kept: saves a full image write and read.
+    let streamed = if job.keep_iso || cancel.load(Ordering::SeqCst) {
+        None
     } else {
-        create_disc_image(&job.video_ts, &job.iso, &job.label, job.capacities, cancel, &mut on_progress)
-            .map(|plan| plan.layer_break.map(|l| l.l0_sectors))
-            .map_err(|e| BurnError::Image(e.to_string()))
-    };
-    // Until the image is renamed into place, a file at `job.iso` is not ours (CLI `--keep-iso PATH`).
-    let image_written = image.is_ok();
-    let result = image.and_then(|layer_break| {
-        if cancel.load(Ordering::SeqCst) {
-            return Err(BurnError::Cancelled);
+        let options = BurnOptions { layer_break: stream_layer_break, ..job.options.clone() };
+        let source = Box::new(ImageStream { image: std::sync::Arc::new(image), ts: udf::Timestamp::now(), stream: None });
+        match burn_with_progress(&mut emit, |tx| burner.burn_source(&job.drive_id, source, job.speed, &options, cancel, tx)) {
+            // Backends report this before writing anything (files only, or the medium): the image file path decides.
+            Err(BurnError::Unsupported(_)) if !cancel.load(Ordering::SeqCst) => None,
+            result => Some(result),
         }
-        let options = BurnOptions { layer_break, ..job.options.clone() };
-        let (tx, rx) = std::sync::mpsc::channel::<BurnProgress>();
-        std::thread::scope(|scope| {
-            scope.spawn(|| rx.into_iter().for_each(&mut emit));
-            burner.burn_iso(&job.drive_id, &job.iso, job.speed, &options, cancel, tx)
-        })
-    });
+    };
+    let mut image_written = false;
+    let result = match streamed {
+        Some(result) => result,
+        None => {
+            let mut last = -1.0;
+            let mut on_progress = |f: f64| {
+                if f - last >= 0.01 || f >= 1.0 {
+                    last = f;
+                    emit(BurnProgress::new(BurnPhase::Preparing, f, IMAGE));
+                }
+            };
+            // The layer break (DVD only) of the written image.
+            let image: Result<Option<u32>, BurnError> = if bluray {
+                udf250::create_bd_image(bd_image_root(&job.video_ts), &job.iso, &label, cancel, &mut on_progress)
+                    .map(|_| None)
+                    .map_err(|e| BurnError::Image(e.to_string()))
+            } else {
+                create_disc_image(&job.video_ts, &job.iso, &job.label, job.capacities, cancel, &mut on_progress)
+                    .map(|plan| plan.layer_break.map(|l| l.l0_sectors))
+                    .map_err(|e| BurnError::Image(e.to_string()))
+            };
+            // Until the image is renamed into place, a file at `job.iso` is not ours (CLI `--keep-iso PATH`).
+            image_written = image.is_ok();
+            image.and_then(|layer_break| {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(BurnError::Cancelled);
+                }
+                let options = BurnOptions { layer_break, ..job.options.clone() };
+                burn_with_progress(&mut emit, |tx| burner.burn_iso(&job.drive_id, &job.iso, job.speed, &options, cancel, tx))
+            })
+        }
+    };
     let keep = job.keep_iso && result.is_ok();
     if !keep {
         if image_written {

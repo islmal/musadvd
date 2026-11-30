@@ -1,5 +1,7 @@
-//! The burn flow shared by GUI and CLI (`burner::burn_video_ts`) against a fake burner: image
-//! creation, layer break hand-over, image clean-up, cancel and error paths, remaining time.
+//! The burn flow shared by GUI and CLI (`burner::burn_video_ts`) against fake burners: the image
+//! streamed into a backend that burns sources (no `.iso` written, verify re-reads the same bytes),
+//! and the image-file fallback for one that cannot (`FakeBurner`): image creation, layer break
+//! hand-over, image clean-up, cancel and error paths, remaining time.
 //! Plus the CLI `burn` error paths, which stop before anything is written.
 //! Builds a small real DVD once; skipped (with a message) when tools/templates are missing.
 
@@ -10,6 +12,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Mutex, OnceLock};
 
 use musadvd::burner::layerbreak::{plan_disc, Capacities};
+use musadvd::burner::source::SectorSource;
 use musadvd::burner::udf::plan_image;
 use musadvd::burner::udf250;
 use musadvd::burner::{
@@ -89,6 +92,8 @@ struct Seen {
     iso_size: u64,
 }
 
+/// Burns image files only: `burn_source` is the trait default ("not supported"), so
+/// `burn_video_ts` falls back to writing an `.iso` for it.
 struct FakeBurner {
     mode: Mode,
     seen: Mutex<Option<Seen>>,
@@ -159,6 +164,134 @@ impl OpticalBurner for FakeBurner {
             send(BurnPhase::Verifying, 0.0);
             send(BurnPhase::Verifying, 1.0);
         }
+        send(BurnPhase::Done, 1.0);
+        Ok(())
+    }
+}
+
+/// What a backend that burns sources received.
+#[derive(Debug, Clone)]
+struct Streamed {
+    speed: WriteSpeed,
+    layer_break: Option<u32>,
+    verify: bool,
+    sectors: u64,
+    rewindable: bool,
+    /// An `.iso` or `.iso.part` at the job's image path when the burn started.
+    image_file: bool,
+    /// What the write pass read (set after a successful burn).
+    written: Vec<u8>,
+}
+
+/// Burns sources like the Windows/Linux backends: reads the source front to back while
+/// "writing" and, with `verify`, reads it again from sector 0 and compares.
+struct StreamBurner {
+    mode: Mode,
+    iso: PathBuf,
+    seen: Mutex<Option<Streamed>>,
+}
+
+impl StreamBurner {
+    fn new(mode: Mode, iso: &Path) -> Self {
+        StreamBurner { mode, iso: iso.to_path_buf(), seen: Mutex::new(None) }
+    }
+
+    fn seen(&self) -> Option<Streamed> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+/// Reads `src` front to back in 128-sector chunks (what the ring feeds pull).
+fn read_all(src: &mut dyn SectorSource, mut chunk_done: impl FnMut(u64) -> Result<(), BurnError>) -> Result<Vec<u8>, BurnError> {
+    let sectors = src.sectors();
+    let mut out = Vec::with_capacity(sectors as usize * 2048);
+    let mut buf = vec![0u8; 128 * 2048];
+    let mut lba = 0;
+    while lba < sectors {
+        let n = 128u64.min(sectors - lba) as usize;
+        src.read(lba, &mut buf[..n * 2048])?;
+        out.extend_from_slice(&buf[..n * 2048]);
+        lba += n as u64;
+        chunk_done(lba)?;
+    }
+    Ok(out)
+}
+
+impl OpticalBurner for StreamBurner {
+    fn list_drives(&self) -> Result<Vec<DriveInfo>, BurnError> {
+        Ok(vec![DriveInfo { id: "fake".into(), name: "Fake Writer (X:)".into(), path: r"X:\".into() }])
+    }
+
+    fn probe_media(&self, _drive_id: &str) -> Result<MediaInfo, BurnError> {
+        Ok(MediaInfo::none())
+    }
+
+    fn burn_iso(
+        &self,
+        _drive_id: &str,
+        _iso_path: &Path,
+        _speed: WriteSpeed,
+        _options: &BurnOptions,
+        _cancel: &AtomicBool,
+        _tx: Sender<BurnProgress>,
+    ) -> Result<(), BurnError> {
+        panic!("a backend that burns sources gets no image file");
+    }
+
+    fn burn_source(
+        &self,
+        drive_id: &str,
+        mut source: Box<dyn SectorSource>,
+        speed: WriteSpeed,
+        options: &BurnOptions,
+        cancel: &AtomicBool,
+        tx: Sender<BurnProgress>,
+    ) -> Result<(), BurnError> {
+        assert_eq!(drive_id, "fake");
+        let sectors = source.sectors();
+        *self.seen.lock().unwrap() = Some(Streamed {
+            speed,
+            layer_break: options.layer_break,
+            verify: options.verify,
+            sectors,
+            rewindable: source.rewindable(),
+            image_file: self.iso.exists() || self.iso.with_extension("iso.part").exists(),
+            written: Vec::new(),
+        });
+        let send = |phase, f| {
+            let _ = tx.send(BurnProgress::new(phase, f, format!("{phase:?}")));
+        };
+        send(BurnPhase::Preparing, 0.0);
+        send(BurnPhase::Formatting, 0.0);
+        let written = read_all(&mut *source, |lba| {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(BurnError::Cancelled);
+            }
+            send(BurnPhase::Writing, lba as f64 / sectors as f64);
+            match self.mode {
+                Mode::Fail if lba * 2 >= sectors => Err(BurnError::Backend("Write error".into())),
+                Mode::UntilCancelled => {
+                    for _ in 0..500 {
+                        if cancel.load(Ordering::SeqCst) {
+                            return Err(BurnError::Cancelled);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    panic!("cancel never arrived")
+                }
+                _ => Ok(()),
+            }
+        })?;
+        send(BurnPhase::Finalizing, 0.0);
+        if options.verify {
+            send(BurnPhase::Verifying, 0.0);
+            let again = read_all(&mut *source, |_| Ok(()))?;
+            if let Some(i) = again.chunks(2048).zip(written.chunks(2048)).position(|(a, b)| a != b) {
+                return Err(BurnError::VerifyFailed { sector: i as u64 });
+            }
+            send(BurnPhase::Verifying, 1.0);
+        }
+        self.seen.lock().unwrap().as_mut().unwrap().written = written;
         send(BurnPhase::Done, 1.0);
         Ok(())
     }
@@ -373,7 +506,8 @@ fn blu_ray_image_reaches_the_burner_without_layer_break() {
     assert!(!outcome.dual_layer && outcome.iso.is_none());
     no_image_left(&iso);
 
-    let seen = burner.seen().expect("burner was called");
+    // `FakeBurner` cannot burn sources: the image-file fallback.
+    let seen = burner.seen().expect("burn_iso was called");
     let planned = udf250::plan_bd_image(bd_fixture().parent().unwrap(), "BRENNTEST").unwrap();
     assert_eq!(seen.iso_size, planned.size_bytes(), "the burner got the complete UDF 2.50 image");
     assert_eq!((seen.layer_break, seen.speed), (None, WriteSpeed::Specific(13_170)));
@@ -472,6 +606,88 @@ fn blu_ray_content_is_recognised() {
     let c = DiscContent::of_folder(bd_fixture()).unwrap();
     assert!(c.bluray && !c.dual_layer && c.sectors > 1500, "{c:?}");
     assert!(!is_bdmv_folder(&bd_fixture().join("STREAM")));
+}
+
+// ---- Streamed burns: the image goes into the backend while it is built --------------------------
+
+fn dir_is_empty(dir: &Path) {
+    let left: Vec<_> = std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok().map(|e| e.file_name())).collect();
+    assert!(left.is_empty(), "files written next to the image path: {left:?}");
+}
+
+#[test]
+fn blu_ray_is_streamed_without_an_image_file() {
+    let dir = scratch("bd_stream");
+    let iso = dir.join("disc.iso");
+    let burner = StreamBurner::new(Mode::Ok, &iso);
+    let updates = Mutex::new(Vec::<BurnUpdate>::new());
+    let outcome =
+        burn_video_ts(&burner, &bd_job(iso.clone()), &AtomicBool::new(false), |u| updates.lock().unwrap().push(u)).unwrap();
+    assert!(!outcome.dual_layer && outcome.iso.is_none());
+    dir_is_empty(&dir);
+
+    let seen = burner.seen().expect("burn_source was called");
+    let planned = udf250::plan_bd_image(bd_fixture().parent().unwrap(), "BRENNTEST").unwrap();
+    assert!(!seen.image_file, "no image file while burning");
+    assert_eq!(seen.sectors, planned.total_sectors as u64, "exactly the image's sectors");
+    assert_eq!(seen.written.len() as u64, planned.size_bytes(), "the source delivered them all");
+    assert_eq!(&seen.written[16 * 2048 + 1..16 * 2048 + 6], b"BEA01", "a UDF 2.50 image");
+    assert!(seen.verify && seen.rewindable, "verify requested on a source that can be read again (and matched)");
+    assert_eq!((seen.layer_break, seen.speed), (None, WriteSpeed::Specific(13_170)));
+
+    let updates = updates.into_inner().unwrap();
+    assert_eq!(updates[0].progress.phase, BurnPhase::Preparing);
+    assert!(updates.iter().any(|u| u.progress.phase == BurnPhase::Verifying && u.progress.fraction >= 1.0));
+    assert!(updates[0].remaining_secs > 0.0 && updates.iter().all(|u| u.remaining_secs.is_finite() && u.remaining_secs >= 0.0));
+    let last = updates.last().unwrap();
+    assert_eq!((last.progress.phase, last.remaining_secs), (BurnPhase::Done, 0.0));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn streamed_dvd_gets_the_layer_break() {
+    let Some(video_ts) = fixture() else { return };
+    let dir = scratch("dl_stream");
+    let iso = dir.join("disc.iso");
+    let plain = plan_image(video_ts, "BRENNTEST", &Default::default(), &Default::default()).unwrap();
+    let caps = Capacities { single_layer: plain.total_sectors - 1, layer: plain.total_sectors };
+    let planned = plan_disc(video_ts, "BRENNTEST", caps).unwrap();
+    let mut j = job(video_ts, iso.clone());
+    j.capacities = caps;
+    let burner = StreamBurner::new(Mode::Ok, &iso);
+    let outcome = burn_video_ts(&burner, &j, &AtomicBool::new(false), |_| {}).unwrap();
+    assert!(outcome.dual_layer && outcome.iso.is_none());
+    dir_is_empty(&dir);
+    let seen = burner.seen().expect("burn_source was called");
+    assert_eq!(seen.layer_break, Some(planned.layer_break.expect("needs two layers").l0_sectors));
+    assert_eq!(seen.sectors, planned.image.total_sectors as u64, "the padded image");
+    assert_eq!(seen.written.len() as u64, planned.image.size_bytes());
+    assert_eq!(&seen.written[16 * 2048 + 1..16 * 2048 + 6], b"CD001", "ISO 9660 bridge");
+    assert!(!seen.image_file && seen.verify && seen.rewindable);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn streamed_failure_and_cancel_leave_no_file() {
+    let dir = scratch("bd_stream_fail");
+    let iso = dir.join("disc.iso");
+    let burner = StreamBurner::new(Mode::Fail, &iso);
+    let err = burn_video_ts(&burner, &bd_job(iso.clone()), &AtomicBool::new(false), |_| {}).unwrap_err();
+    assert!(matches!(&err, BurnError::Backend(m) if m == "Write error"), "{err}");
+    assert!(burner.seen().is_some());
+    dir_is_empty(&dir);
+
+    let cancel = AtomicBool::new(false);
+    let burner = StreamBurner::new(Mode::UntilCancelled, &iso);
+    let err = burn_video_ts(&burner, &bd_job(iso.clone()), &cancel, |u| {
+        if u.progress.phase == BurnPhase::Writing {
+            cancel.store(true, Ordering::SeqCst);
+        }
+    })
+    .unwrap_err();
+    assert!(matches!(err, BurnError::Cancelled), "{err}");
+    dir_is_empty(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 // ---- CLI `burn`: error paths that stop before an image is written ---------------------------
