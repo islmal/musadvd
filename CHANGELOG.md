@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-11-30
+
+### Fixed
+
+- **Menus without selectable buttons**: a menu page whose highlight had a row too complex to encode (many small captions across a page of thumbnails) lost its whole highlight and button table, so nothing on it could be selected. Such rows are now simplified until they fit, and a menu that still ends up without a highlight stops the build with an error instead of producing a dead disc.
+- **Menu clips of merged titles**: chapter thumbnails and motion clips of a title merged from several files now come from the right file (they read past the end of the first one, which took hours and showed the wrong episode); the menu editor preview matches.
+- **Black chapter thumbnails**: a clip that would start at an episode's very first frame starts 10 % into the episode, past the black frame and the shared opening.
+- **Custom and Blu-ray motion menus**: the build gets the same motion decision as the size estimate (the template switch is hidden for them).
+- Flaky Linux CI test: fake tool scripts are executed only once the kernel no longer reports them busy.
+
+### Changed
+
+- **Burning without a temporary image**: unless the image is to be kept, the disc image is built on the fly while burning and again for the verify pass; backends that cannot burn a stream fall back to the image file.
+- **Default chapter pages** highlight only the thumbnail; the caption just names it (smaller highlights, fewer buttons).
+- **Still menus** follow the motion-menu setting for custom layouts too; progress during a titleset's encode moves per title.
+
+### Performance
+
+- Titles merged into few titlesets are encoded in parallel (one job per title) instead of one after another per titleset.
+- 2-pass encodes measure loudness inside the analysis pass (one full decode less per title).
+- Inputs are probed concurrently; DTS-HD MA bit rates are measured only for tracks a build uses; GPU decode and GPU scaling probes are reused per source format.
+- Chapter thumbnails are extracted with one ffmpeg per file; menu images are decoded once and shared across pages; Blu-ray menu pages render in parallel.
+- Crop detection and per-track loudness measurements run concurrently; `.bin/.cue` sources are read in runs of sectors.
+
 ### Removed
 
 - **growisofs/xorriso fallback on Linux**: burning and erasing a DVD-RW always use MusaDVD's own MMC writer over `SG_IO`. The `.deb` no longer recommends `xorriso`/`dvd+rw-tools` and the AUR package drops them as optional dependencies. A drive the user may not open now stops with an error that names the `cdrom`/`optical` group to join.
