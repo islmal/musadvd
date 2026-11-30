@@ -613,6 +613,13 @@ fn layout_titles(titles: &[BdTitle], groups: &[Range<usize>], disc: &Layout) -> 
                     start_secs: t.info.trim_start() + (t.info.duration_secs * 0.1).clamp(0.0, 300.0).min((t.info.duration_secs - 1.0).max(0.0)),
                     has_audio: !t.info.audio.is_empty(),
                 },
+                parts: members
+                    .iter()
+                    .map(|m| {
+                        let clip = ClipSource { path: m.info.path.clone(), start_secs: m.info.trim_start(), has_audio: !m.info.audio.is_empty() };
+                        (clip, m.info.duration_secs)
+                    })
+                    .collect(),
                 audio_sources: t.audio.iter().map(|&a| t.info.audio[a].index).collect(),
                 subtitle_sources: t.subtitle_sources(),
                 audio_labels: t.audio_labels(disc),

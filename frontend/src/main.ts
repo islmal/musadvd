@@ -2543,6 +2543,7 @@ function editorTitles(): EditorTitle[] {
       durationSecs: offset,
       chapterNames: names,
       chapterStarts: starts,
+      parts: members.map((m) => ({ path: m.meta.path, trimStart: m.trimStart ?? 0, durationSecs: effDuration(m) })),
       // The end of a merged entry is the end of its last file.
       afterPlayback: members[members.length - 1].afterPlayback,
       clipStartSecs: (t.trimStart ?? 0) + Math.min(effDuration(t) * 0.1, 300, Math.max(effDuration(t) - 1, 0)),

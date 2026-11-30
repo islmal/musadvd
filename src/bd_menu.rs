@@ -1073,6 +1073,7 @@ mod tests {
             chapters,
             duration_secs: 100.0,
             clip: ClipSource { path: "a.mkv".into(), start_secs: 10.0, has_audio: true },
+            parts: vec![],
             audio_sources: vec![1, 2],
             subtitle_sources: vec![3],
             audio_labels: vec![],

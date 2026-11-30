@@ -602,6 +602,7 @@ mod tests {
             chapters,
             duration_secs: 100.0,
             clip: ClipSource { path: "a.mkv".into(), start_secs: 10.0, has_audio: true },
+            parts: vec![],
             audio_sources: audio.to_vec(),
             subtitle_sources: subs.to_vec(),
             audio_labels: audio.iter().map(|a| format!("Aud{a}")).collect(),

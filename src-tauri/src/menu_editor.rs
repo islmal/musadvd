@@ -52,6 +52,7 @@ fn layout_titles(titles: &[EditorTitle]) -> Vec<LayoutTitle> {
             chapters: t.chapters,
             duration_secs: t.duration_secs,
             clip: ClipSource { path: t.path.clone().into(), start_secs: t.clip_start_secs.unwrap_or_else(|| (t.duration_secs * 0.1).min(300.0)), has_audio: true },
+            parts: vec![],
             audio_sources: t.audio_tracks.iter().map(|a| a.source).collect(),
             subtitle_sources: t.subtitle_tracks.iter().map(|s| s.source).collect(),
             audio_labels: t.audio_tracks.iter().map(|a| a.label.clone()).collect(),

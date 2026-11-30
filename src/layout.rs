@@ -623,6 +623,9 @@ pub struct LayoutTitle {
     pub duration_secs: f64,
     /// Source file and default sample start (10 %).
     pub clip: ClipSource,
+    /// Source files in play order with their (trimmed) duration; `start_secs` is the trimmed start
+    /// of the file. Empty: positions are read from `clip.path` directly.
+    pub parts: Vec<(ClipSource, f64)>,
     /// Source stream indices of the audio tracks on the disc, in DVD stream order.
     pub audio_sources: Vec<u32>,
     /// Source stream indices of the subtitles on the disc, in DVD stream order.
@@ -1979,10 +1982,18 @@ pub(crate) fn video_clip(titles: &[LayoutTitle], title: u32, start: Option<f64>,
 
 pub(crate) fn clip_of(titles: &[LayoutTitle], title: u32, start: Option<f64>) -> ClipSource {
     let t = &titles[title as usize - 1];
-    match start {
-        Some(s) => ClipSource { start_secs: s.clamp(0.0, (t.duration_secs - crate::menu::DEFAULT_MOTION_SECS).max(0.0)), ..t.clip.clone() },
-        None => t.clip.clone(),
+    let Some(s) = start else { return t.clip.clone() };
+    let keep_inside = |s: f64, dur: f64| s.clamp(0.0, (dur - crate::menu::DEFAULT_MOTION_SECS).max(0.0));
+    // A title joined from several files: `s` is on the title's timeline, so pick the file it falls
+    // in. Seeking past a file's end with `-stream_loop` decodes the whole file over and over.
+    let mut offset = 0.0;
+    for (i, (part, dur)) in t.parts.iter().enumerate() {
+        if s < offset + dur || i + 1 == t.parts.len() {
+            return ClipSource { start_secs: part.start_secs + keep_inside(s - offset, *dur), ..part.clone() };
+        }
+        offset += dur;
     }
+    ClipSource { start_secs: keep_inside(s, t.duration_secs), ..t.clip.clone() }
 }
 
 /// Box of an element in frame pixels (keys scale like [`frame_box`], but stay fractional).
@@ -2814,15 +2825,11 @@ pub fn build_custom_menus(
                 blur: 0.0,
             },
             VideoAssetSource::Title { title, start_secs } => {
-                let path = titles.get((*title as usize).saturating_sub(1)).map(|t| t.clip.path.clone()).unwrap_or_default();
-                MenuBackground::Video {
-                    clip: ClipSource {
-                        path,
-                        start_secs: start_secs.unwrap_or(0.0),
-                        has_audio: false,
-                    },
-                    blur: 0.0,
-                }
+                let clip = match titles.get((*title as usize).saturating_sub(1)) {
+                    Some(_) => ClipSource { has_audio: false, ..clip_of(titles, *title, Some(start_secs.unwrap_or(0.0))) },
+                    None => ClipSource { path: PathBuf::new(), start_secs: start_secs.unwrap_or(0.0), has_audio: false },
+                };
+                MenuBackground::Video { clip, blur: 0.0 }
             }
         };
         let prefix = bridge.vob.trim_end_matches(".mpg");
@@ -2889,12 +2896,31 @@ mod tests {
                 chapters: 4,
                 duration_secs: 600.0,
                 clip: ClipSource { path: format!("film{i}.mkv").into(), start_secs: 60.0, has_audio: true },
+                parts: vec![],
                 audio_sources: vec![1, 2],
                 subtitle_sources: vec![3],
                 audio_labels: vec![],
                 subtitle_labels: vec![],
             })
             .collect()
+    }
+
+    #[test]
+    fn clip_of_joined_title_seeks_inside_the_right_file() {
+        let part = |p: &str, trim: f64| (ClipSource { path: p.into(), start_secs: trim, has_audio: true }, 300.0);
+        let mut t = titles(1);
+        t[0].duration_secs = 900.0;
+        t[0].parts = vec![part("e1.mp4", 0.0), part("e2.mp4", 5.0), part("e3.mp4", 0.0)];
+        let at = |s: f64| {
+            let c = clip_of(&t, 1, Some(s));
+            (c.path.to_string_lossy().into_owned(), c.start_secs)
+        };
+        assert_eq!(at(10.0), ("e1.mp4".into(), 10.0));
+        assert_eq!(at(310.0), ("e2.mp4".into(), 15.0), "title time 310 s = 10 s into e2, plus its trim");
+        assert_eq!(at(890.0), ("e3.mp4".into(), 275.0), "clamped so the 25 s clip never loops");
+        assert_eq!(at(5000.0), ("e3.mp4".into(), 275.0), "past the end stays in the last file");
+        // No parts: the old single-file behaviour.
+        assert_eq!(clip_of(&titles(1), 1, Some(100.0)).start_secs, 100.0);
     }
 
     fn text(x: f64, y: f64, label: &str, action: Option<Action>) -> Element {

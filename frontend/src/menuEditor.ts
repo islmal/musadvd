@@ -30,6 +30,7 @@ import {
   OVERLAY_LABELS,
   type GradientOverlay,
   chapterLabel,
+  sourceAt,
   draftLayout,
   MENU_PRESETS,
   PRESET_SOUNDS,
@@ -414,8 +415,9 @@ export function mountMenuEditor(opts: EditorOptions) {
   const frameOf = (title: number, start?: number | null) => {
     const t = titles[title - 1];
     if (!t) return Promise.reject(new Error(tr("menuEditor.titelFehlt")));
-    const at = start ?? clipStart(t);
-    return preview("frame", `${t.path}@${at.toFixed(1)}`, () => titleFrame(t.path, at));
+    // An explicit start is on the title's timeline (a merged title spans several files); the default is a file time.
+    const src = start == null ? { path: t.path, at: clipStart(t) } : sourceAt(t, start);
+    return preview("frame", `${src.path}@${src.at.toFixed(1)}`, () => titleFrame(src.path, src.at));
   };
   const imageOf = (path: string) => preview("image", path, () => imagePreview(path));
   type VideoSource = { title: number; startSecs?: number | null; path?: string };
@@ -1885,7 +1887,7 @@ export function mountMenuEditor(opts: EditorOptions) {
   const tlWaves = new Map<string, number[] | null>();
   function tlWave(s: CustomMenu["audio"]): number[] | null {
     const t = s.type === "title" ? titles[s.title - 1] : undefined;
-    const src = s.type === "file" ? { path: s.path, start: 0 } : t && s.type === "title" ? { path: t.path, start: s.startSecs ?? clipStart(t) } : null;
+    const src = s.type === "file" ? { path: s.path, start: 0 } : t && s.type === "title" ? (s.startSecs == null ? { path: t.path, start: clipStart(t) } : (({ path, at }) => ({ path, start: at }))(sourceAt(t, s.startSecs))) : null;
     if (!src) return null;
     const k = `${src.path}@${src.start}`;
     if (!tlWaves.has(k)) {

@@ -259,6 +259,8 @@ export interface EditorTitle {
   chapterStarts?: number[];
   /** Source time of the menu clips: where the build starts them (trim start + 10 %, at most 5 min). */
   clipStartSecs?: number;
+  /** Source files of a merged title in play order (trimmed start, trimmed duration); absent = `path` alone. */
+  parts?: { path: string; trimStart: number; durationSecs: number }[];
   /** Audio tracks that go onto the disc. */
   audioTracks?: TrackRef[];
   /** Text subtitles that go onto the disc. */
@@ -373,6 +375,23 @@ export function madeForOtherTitles(layout: CustomLayout, key: string | null, tit
 }
 
 /** Label of chapter `n` (1-based): the source's chapter name or "Kapitel n". */
+/** Seconds a menu clip runs at most (the engine's `DEFAULT_MOTION_SECS`): starts stay this far before a file's end. */
+const MOTION_SECS = 25;
+
+/** File and file time of a position on a title's timeline: a merged title continues one file
+ * after the other (the engine's `layout::clip_of`). */
+export function sourceAt(t: EditorTitle, at: number): { path: string; at: number } {
+  const keep = (s: number, dur: number) => Math.min(Math.max(s, 0), Math.max(dur - MOTION_SECS, 0));
+  const parts = t.parts ?? [];
+  let offset = 0;
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    if (at < offset + p.durationSecs || i === parts.length - 1) return { path: p.path, at: p.trimStart + keep(at - offset, p.durationSecs) };
+    offset += p.durationSecs;
+  }
+  return { path: t.path, at: keep(at, t.durationSecs) };
+}
+
 export function chapterLabel(t: EditorTitle | undefined, n: number): string {
   return t?.chapterNames?.[n - 1]?.trim() || tr("layout.kapitel", { n });
 }

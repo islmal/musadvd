@@ -1728,6 +1728,7 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
                 chapters: members.iter().map(|m| m.chapters.len()).sum(),
                 duration_secs: members.iter().map(|m| m.info.duration_secs).sum(),
                 clip: t.clip(),
+                parts: members.iter().map(|m| (m.clip_at(0.0), m.info.duration_secs)).collect(),
                 audio_sources: t.audio.iter().map(|&a| t.info.audio[a].index).collect(),
                 subtitle_sources: t.subtitle_sources(),
                 audio_labels: t.audio_labels(),

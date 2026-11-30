@@ -9,6 +9,7 @@ fn dummy_title() -> LayoutTitle {
         chapters: 3,
         duration_secs: 120.0,
         clip: musadvd::author::ClipSource { path: "t1.mpg".into(), start_secs: 0.0, has_audio: true },
+        parts: vec![],
         audio_sources: vec![0],
         subtitle_sources: vec![0],
         audio_labels: vec!["Stereo".into()],
