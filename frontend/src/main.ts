@@ -2561,9 +2561,10 @@ function layoutIsStale(): boolean {
   return !!state.customLayout && state.titles.length > 0 && madeForOtherTitles(state.customLayout, state.customLayoutKey, editorTitles());
 }
 
-/** Whether the menus move (size estimate): template motion switch or moving custom menus. */
+/** Whether the menus move (size estimate and the build's `motionMenu`). */
 function usesMotion(): boolean {
-  return state.menuMode === "custom" ? !!state.customLayout?.menus.some(isMoving) : state.motion;
+  // The switch only steers DVD template menus: custom menus move when they hold video or sound, Blu-ray menus always.
+  return state.menuMode === "custom" ? !!state.customLayout?.menus.some(isMoving) : isBluray() || state.motion;
 }
 
 let layoutCheckSeq = 0;
@@ -3264,7 +3265,7 @@ async function convert() {
       template: state.menuMode === "template" ? state.template : "",
       output: state.output.trim(),
       twoPass: state.twoPass,
-      motionMenu: state.motion,
+      motionMenu: usesMotion(),
       motionDuration: null,
       menuTitle: state.menuTitle.trim() || null,
       customLayout: state.menuMode === "custom" ? state.customLayout : null,
