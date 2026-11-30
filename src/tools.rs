@@ -350,9 +350,13 @@ impl Toolchain {
     }
 
     fn ffmpeg_command(&self, args: &[OsString]) -> Command {
+        self.ffmpeg_command_at("error", args)
+    }
+
+    fn ffmpeg_command_at(&self, loglevel: &str, args: &[OsString]) -> Command {
         let mut cmd = self.command(&self.ffmpeg);
         // Progress goes to stderr, so stdout stays free for piped output.
-        cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-progress", "pipe:2", "-nostats"])
+        cmd.args(["-hide_banner", "-nostdin", "-loglevel", loglevel, "-progress", "pipe:2", "-nostats"])
             .args(args)
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -378,16 +382,37 @@ impl Toolchain {
         &self,
         args: &[OsString],
         duration_secs: f64,
-        mut progress: impl FnMut(FfmpegProgress),
+        progress: impl FnMut(FfmpegProgress),
     ) -> Result<(), ToolError> {
+        self.run_ffmpeg_progress("error", args, duration_secs, progress).await.map(|_| ())
+    }
+
+    /// Like [`Self::ffmpeg_with`] at `-loglevel info`, returning the non-progress stderr lines
+    /// (e.g. loudnorm's JSON report) so one run can analyse and report at once.
+    pub async fn ffmpeg_with_log(
+        &self,
+        args: &[OsString],
+        duration_secs: f64,
+        progress: impl FnMut(FfmpegProgress),
+    ) -> Result<String, ToolError> {
+        self.run_ffmpeg_progress("info", args, duration_secs, progress).await
+    }
+
+    async fn run_ffmpeg_progress(
+        &self,
+        loglevel: &str,
+        args: &[OsString],
+        duration_secs: f64,
+        mut progress: impl FnMut(FfmpegProgress),
+    ) -> Result<String, ToolError> {
         let mut child =
-            self.ffmpeg_command(args).spawn().map_err(|error| ToolError::Io { tool: "ffmpeg".into(), error })?;
+            self.ffmpeg_command_at(loglevel, args).spawn().map_err(|error| ToolError::Io { tool: "ffmpeg".into(), error })?;
         let stderr = child.stderr.take().ok_or_else(|| missing_pipe("ffmpeg", "stderr"))?;
         let log = drive_ffmpeg_stderr(stderr, duration_secs, &mut progress).await;
         let status = child.wait().await.map_err(|error| ToolError::Io { tool: "ffmpeg".into(), error })?;
         if status.success() {
             progress(FfmpegProgress { fraction: 1.0, ..Default::default() });
-            Ok(())
+            Ok(log)
         } else {
             Err(ToolError::Failed { tool: "ffmpeg".into(), status: status.to_string(), log: tail(&log, 30) })
         }
@@ -711,10 +736,26 @@ impl Toolchain {
         mode: HwAccelMode,
         encoder: Option<BdEncoder>,
     ) -> (Option<&'static str>, Option<String>) {
-        let paired = encoder.filter(|e| e.is_hw());
+        self.probe_hwaccel_known(input, mode, encoder, None).await
+    }
+
+    /// [`Self::probe_hwaccel_for`] with the already-probed video stream of `input`: its fields form
+    /// the cache signature, so no extra ffprobe runs (`None` probes it like `probe_hwaccel_for`).
+    pub async fn probe_hwaccel_known(
+        &self,
+        input: &Path,
+        mode: HwAccelMode,
+        paired: Option<BdEncoder>,
+        video: Option<&crate::probe::VideoStream>,
+    ) -> (Option<&'static str>, Option<String>) {
+        let paired = paired.filter(|e| e.is_hw());
         // Episodes of one project mostly share codec/resolution: reuse the verdict instead of
         // re-running up to three 30 s ffmpeg probes per title.
-        let key = match self.video_stream_signature(input).await {
+        let sig = match video {
+            Some(v) => Some(format!("{},{},{},{},{}", v.codec, v.width, v.height, v.pix_fmt, v.profile.as_deref().unwrap_or(""))),
+            None => self.video_stream_signature(input).await,
+        };
+        let key = match sig {
             Some(sig) => {
                 let hws = hwaccel_candidates(mode).join(",");
                 Some(format!("{}|{hws}|{}|{sig}", self.ffmpeg.display(), paired.map_or("", |e| e.codec())))
@@ -1183,6 +1224,25 @@ mod tests {
         assert!(!rt.block_on(tool_works(&fake, true)));
         assert!(!rt.block_on(tool_works(&dir.join("missing.exe"), false)));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A menu whose only subpicture is skipped (end before start, so no mask is even loaded) must
+    /// fail the build instead of leaving buttons nobody can select. The runner is native Rust.
+    #[test]
+    fn spumux_menu_without_encoded_highlight_fails() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = std::env::temp_dir().join(format!("cx_spumux_menu_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("menu.xml"),
+            r#"<subpictures><stream><spu start="00:00:05" end="00:00:01" highlight="h.png" select="s.png"><button name="b1" x0="0" y0="0" x1="10" y1="10"/></spu></stream></subpictures>"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("in.mpg"), b"").unwrap();
+        let tools = Toolchain { ffmpeg: "ffmpeg".into(), ffprobe: "ffprobe".into(), priority: ProcessPriority::Normal, notes: Vec::new() };
+        let err = rt.block_on(tools.spumux(&dir, "menu.xml", "in.mpg", "out.mpg", 0)).unwrap_err();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(matches!(&err, ToolError::Failed { log, .. } if log.contains("no selectable buttons")), "{err:?}");
     }
 
     #[test]

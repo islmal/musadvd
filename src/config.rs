@@ -1,6 +1,7 @@
-//! Global application settings ("Allgemeine Einstellungen"), persisted as JSON.
+//! Global application settings ("General settings"), persisted as JSON.
 //!
-//! Default location: `%APPDATA%\convertx-rust\settings.json`. Unknown fields are ignored and
+//! Default location: `%APPDATA%\musadvd\settings.json` (Unix: `$XDG_CONFIG_HOME/musadvd/`, see
+//! [`AppSettings::default_path`]). Unknown fields are ignored and
 //! missing fields take their defaults, so files from older or newer versions keep loading.
 //! [`AppSettings::sanitized`] clamps numbers and replaces unknown choices with the defaults.
 

@@ -492,6 +492,30 @@ pub async fn probe(ffprobe: &Path, path: &Path) -> Result<MediaInfo, ProbeError>
 }
 
 /// Duration in seconds of `path` from the container header only (no stream or chapter scan).
+/// Probes all inputs concurrently (at most `limit` at once). Results are in input order so the
+/// caller reports the first failing input; dropping the returned future aborts the probes.
+pub async fn probe_all(
+    ffprobe: &Path,
+    inputs: &[PathBuf],
+    limit: usize,
+) -> Result<Vec<Result<MediaInfo, ProbeError>>, tokio::task::JoinError> {
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(limit.max(1)));
+    let mut set = tokio::task::JoinSet::new();
+    for (i, input) in inputs.iter().enumerate() {
+        let (sem, ffprobe, input) = (sem.clone(), ffprobe.to_path_buf(), input.clone());
+        set.spawn(async move {
+            let _permit = sem.acquire_owned().await.expect("semaphore is never closed");
+            (i, probe(&ffprobe, &input).await)
+        });
+    }
+    let mut results: Vec<Option<_>> = inputs.iter().map(|_| None).collect();
+    while let Some(joined) = set.join_next().await {
+        let (i, r) = joined?;
+        results[i] = Some(r);
+    }
+    Ok(results.into_iter().map(|r| r.expect("every input was probed")).collect())
+}
+
 pub async fn probe_duration(ffprobe: &Path, path: &Path) -> Result<f64, ProbeError> {
     let out = crate::tools::tool_command(ffprobe, crate::tools::ProcessPriority::Normal)
         .args(["-v", "quiet", "-show_entries", "format=duration", "-of", "csv=p=0"])

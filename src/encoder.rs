@@ -14,7 +14,6 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
-use tokio::io::AsyncBufReadExt;
 
 use crate::bd::BdRate;
 use crate::author::{ClipSource, MenuFrame, Resolution, TvStandard};
@@ -767,25 +766,26 @@ pub fn loudnorm_measure_args(info: &MediaInfo, index: u32) -> Vec<OsString> {
 /// Loudness filter per audio track (`None` for silent filler tracks and tracks that cannot be
 /// measured): one measuring run each, the first half of loudnorm's two-pass mode.
 pub async fn measure_loudnorm(tools: &Toolchain, info: &MediaInfo, tracks: &[Option<&AudioStream>]) -> Result<Vec<Option<String>>, ToolError> {
-    // The tracks are independent measuring runs: spawn them all (a title has only a handful),
-    // then collect in track order so the first error in order wins.
-    let handles: Vec<_> = tracks
-        .iter()
-        .map(|track| {
-            track.map(|t| {
-                let tools = tools.clone();
-                let args = loudnorm_measure_args(info, t.index);
-                tokio::spawn(async move { tools.ffmpeg_report(&args).await })
-            })
-        })
-        .collect();
+    // The tracks are independent measuring runs (a title has only a handful): run them side by
+    // side in a JoinSet, whose drop aborts them (and kills their ffmpeg) when the build is
+    // cancelled, then fold in track order so the first error in order wins.
+    let mut set = tokio::task::JoinSet::new();
+    for (i, track) in tracks.iter().enumerate() {
+        if let Some(t) = track {
+            let tools = tools.clone();
+            let args = loudnorm_measure_args(info, t.index);
+            set.spawn(async move { (i, tools.ffmpeg_report(&args).await) });
+        }
+    }
+    let mut logs: Vec<Option<Result<String, ToolError>>> = tracks.iter().map(|_| None).collect();
+    while let Some(res) = set.join_next().await {
+        let (i, log) = res.map_err(|e| ToolError::Io { tool: "ffmpeg".into(), error: std::io::Error::other(e) })?;
+        logs[i] = Some(log);
+    }
     let mut filters = Vec::new();
-    for handle in handles {
-        filters.push(match handle {
-            Some(h) => {
-                let log = h.await.map_err(|e| ToolError::Io { tool: "ffmpeg".into(), error: std::io::Error::other(e) })??;
-                parse_loudnorm_report(&log).map(|l| l.filter())
-            }
+    for log in logs {
+        filters.push(match log {
+            Some(log) => parse_loudnorm_report(&log?).map(|l| l.filter()),
             None => None,
         });
     }
@@ -1279,47 +1279,46 @@ async fn run_first_pass(
     job: &EncodeJob<'_>,
     gpu_scale: bool,
     measure: bool,
-    mut progress: impl FnMut(FfmpegProgress),
+    progress: impl FnMut(FfmpegProgress),
 ) -> Result<Option<Vec<Option<String>>>, ToolError> {
     let duration = job.info.duration_secs;
     if !measure {
         tools.ffmpeg_with(&job.first_pass_args_with(gpu_scale), duration, progress).await?;
         return Ok(None);
     }
-    let io = |error| ToolError::Io { tool: "ffmpeg".into(), error };
-    let mut cmd = crate::tools::tool_command(&tools.ffmpeg, tools.priority);
-    // loudnorm prints its JSON at info level, which `Toolchain::ffmpeg_with` neither requests nor
-    // returns on success; progress blocks are told apart from log lines by their key.
-    cmd.args(["-hide_banner", "-nostdin", "-loglevel", "info", "-progress", "pipe:2", "-nostats"])
-        .args(job.first_pass_args_measuring(gpu_scale))
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped());
-    let mut child = cmd.spawn().map_err(io)?;
-    let stderr = child.stderr.take().ok_or_else(|| io(std::io::Error::other("no stderr pipe")))?;
-    let mut lines = tokio::io::BufReader::new(stderr).lines();
-    let (mut log, mut p) = (String::new(), FfmpegProgress::default());
-    while let Ok(Some(line)) = lines.next_line().await {
-        match line.split_once('=').map(|(k, v)| (k.trim(), v.trim())) {
-            Some(("out_time_us", v)) if duration > 0.0 => p.fraction = (v.parse::<f64>().unwrap_or(0.0) / 1e6 / duration).clamp(0.0, 1.0),
-            Some(("frame", v)) => p.frame = v.parse().unwrap_or(p.frame),
-            Some(("fps", v)) => p.fps = v.parse().unwrap_or(p.fps),
-            Some(("progress", _)) => progress(p),
-            Some((k, _)) if k.starts_with("stream_") || ["out_time_us", "out_time_ms", "out_time", "bitrate", "total_size", "dup_frames", "drop_frames", "speed"].contains(&k) => {}
-            _ => {
-                log.push_str(&line);
-                log.push('\n');
-            }
-        }
-    }
-    let status = child.wait().await.map_err(io)?;
-    if !status.success() {
-        let mut last: Vec<&str> = log.lines().rev().take(30).collect();
-        last.reverse();
-        let tail = last.join("\n");
-        return Err(ToolError::Failed { tool: "ffmpeg".into(), status: status.to_string(), log: tail });
-    }
-    progress(FfmpegProgress { fraction: 1.0, ..Default::default() });
+    // loudnorm prints its JSON at info level, which `ffmpeg_with` neither requests nor returns.
+    let log = tools.ffmpeg_with_log(&job.first_pass_args_measuring(gpu_scale), duration, progress).await?;
     Ok(Some(parse_loudnorm_reports(&log, job.audio.len())))
+}
+
+/// 2-pass analysis (stale statistics removed first) and loudness scan ahead of the final encode.
+/// `measure_loudness`: the scan rides on the analysis run of a 2-pass encode, else it is a run of
+/// its own (1-pass, stream copy). Returns the final phase and, when scanned, the job with its
+/// loudness filters.
+async fn analyse_loudness<'a>(
+    tools: &Toolchain,
+    job: &EncodeJob<'a>,
+    gpu_scale: bool,
+    measure_loudness: bool,
+    progress: impl FnMut(FfmpegProgress),
+) -> Result<(EncodePhase, Option<EncodeJob<'a>>), ToolError> {
+    let mut scanned = None;
+    if measure_loudness && !job.uses_two_pass() {
+        let tracks: Vec<_> = job.audio.iter().map(|a| Some(*a)).collect();
+        scanned = Some(measure_loudnorm(tools, job.info, &tracks).await?);
+    }
+    let final_phase = if job.uses_two_pass() {
+        cleanup_two_pass(job)?;
+        scanned = run_first_pass(tools, job, gpu_scale, measure_loudness, progress).await?;
+        EncodePhase::Final
+    } else {
+        EncodePhase::Single
+    };
+    Ok((final_phase, scanned.map(|audio_filters| EncodeJob { audio_filters, ..job.clone() })))
+}
+
+fn cleanup_two_pass(job: &EncodeJob) -> Result<(), ToolError> {
+    job.cleanup_passlogs().map_err(|error| ToolError::Io { tool: "2-pass log cleanup".into(), error })
 }
 
 /// [`run_encode`] with additional standalone external subtitle files (`external_subtitles`),
@@ -1366,31 +1365,9 @@ pub async fn run_encode_with_external(
     } else {
         false
     };
-    let cleanup = |job: &EncodeJob| {
-        job.cleanup_passlogs().map_err(|error| ToolError::Io { tool: "2-pass log cleanup".into(), error })
-    };
-    // `measure_loudness`: the loudness scan rides on the analysis run of a 2-pass encode, else it
-    // is a run of its own (1-pass, stream copy).
-    let mut scanned = None;
-    if measure_loudness && !job.uses_two_pass() {
-        let tracks: Vec<_> = job.audio.iter().map(|a| Some(*a)).collect();
-        scanned = Some(measure_loudnorm(tools, job.info, &tracks).await?);
-    }
-    let final_phase = if job.uses_two_pass() {
-        cleanup(job)?;
-        scanned = run_first_pass(tools, job, gpu_scale, measure_loudness, |p| progress(EncodePhase::Analysis, p)).await?;
-        EncodePhase::Final
-    } else {
-        EncodePhase::Single
-    };
-    let measured_job;
-    let job = match scanned {
-        Some(audio_filters) => {
-            measured_job = EncodeJob { audio_filters, ..job.clone() };
-            &measured_job
-        }
-        None => job,
-    };
+    let (final_phase, measured_job) =
+        analyse_loudness(tools, job, gpu_scale, measure_loudness, |p| progress(EncodePhase::Analysis, p)).await?;
+    let job = measured_job.as_ref().unwrap_or(job);
     let logs = if stages.is_empty() {
         let out = job.dir.join(job.vob());
         tools.ffmpeg_with(&job.encode_args_with(out, gpu_scale), duration, |p| progress(final_phase, p)).await?;
@@ -1402,7 +1379,7 @@ pub async fn run_encode_with_external(
             .await?
     };
     if job.uses_two_pass() {
-        cleanup(job)?;
+        cleanup_two_pass(job)?;
     }
     Ok(logs)
 }
@@ -1451,37 +1428,15 @@ pub async fn run_encode_with_external_to_sink(
     } else {
         false
     };
-    let cleanup = |job: &EncodeJob| {
-        job.cleanup_passlogs().map_err(|error| ToolError::Io { tool: "2-pass log cleanup".into(), error })
-    };
-    // `measure_loudness`: the loudness scan rides on the analysis run of a 2-pass encode, else it
-    // is a run of its own (1-pass, stream copy).
-    let mut scanned = None;
-    if measure_loudness && !job.uses_two_pass() {
-        let tracks: Vec<_> = job.audio.iter().map(|a| Some(*a)).collect();
-        scanned = Some(measure_loudnorm(tools, job.info, &tracks).await?);
-    }
-    let final_phase = if job.uses_two_pass() {
-        cleanup(job)?;
-        scanned = run_first_pass(tools, job, gpu_scale, measure_loudness, |p| progress(EncodePhase::Analysis, p)).await?;
-        EncodePhase::Final
-    } else {
-        EncodePhase::Single
-    };
-    let measured_job;
-    let job = match scanned {
-        Some(audio_filters) => {
-            measured_job = EncodeJob { audio_filters, ..job.clone() };
-            &measured_job
-        }
-        None => job,
-    };
+    let (final_phase, measured_job) =
+        analyse_loudness(tools, job, gpu_scale, measure_loudness, |p| progress(EncodePhase::Analysis, p)).await?;
+    let job = measured_job.as_ref().unwrap_or(job);
     let args = job.encode_args_with("pipe:1", gpu_scale);
     let logs = tools
         .ffmpeg_spumux_pipeline_to_sink(&args, &job.dir, &stages, sink, duration, |p| progress(final_phase, p))
         .await?;
     if job.uses_two_pass() {
-        cleanup(job)?;
+        cleanup_two_pass(job)?;
     }
     Ok(logs)
 }
@@ -2304,7 +2259,9 @@ pub fn thumbnail_args(input: &Path, at_secs: f64, output: &Path) -> Vec<OsString
 pub fn thumbnails_args(input: &Path, frames: &[(f64, PathBuf)]) -> Vec<OsString> {
     let mut a: Vec<OsString> = vec!["-y".into()];
     for (at, _) in frames {
-        a.extend(["-ss".into(), format!("{at:.3}").into(), "-i".into(), input.as_os_str().to_owned()]);
+        // One frame per input needs no decoder threads; 32 inputs x many processes of frame
+        // threads would allocate huge pools (e.g. 4K HEVC).
+        a.extend(["-ss".into(), format!("{at:.3}").into(), "-threads".into(), "1".into(), "-i".into(), input.as_os_str().to_owned()]);
     }
     for (n, (_, output)) in frames.iter().enumerate() {
         a.extend(["-map".into(), format!("{n}:V:0").into(), "-frames:v".into(), "1".into(), "-vf".into()]);
@@ -3525,7 +3482,7 @@ mod tests {
         let many = thumbnails_args(Path::new("in.mp4"), &[(5.0, "a.png".into()), (9.5, "b.png".into())]);
         let s = |a: Vec<OsString>| a.iter().map(|x| x.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
         let vf = "-vf scale=trunc(ih*dar/2)*2:ih,setsar=1,scale=384:-2";
-        assert_eq!(s(many), format!("-y -ss 5.000 -i in.mp4 -ss 9.500 -i in.mp4 -map 0:V:0 -frames:v 1 {vf} a.png -map 1:V:0 -frames:v 1 {vf} b.png"));
+        assert_eq!(s(many), format!("-y -ss 5.000 -threads 1 -i in.mp4 -ss 9.500 -threads 1 -i in.mp4 -map 0:V:0 -frames:v 1 {vf} a.png -map 1:V:0 -frames:v 1 {vf} b.png"));
         assert!(s(one).contains(vf));
     }
 

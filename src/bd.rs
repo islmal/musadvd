@@ -475,7 +475,7 @@ async fn encode_bd_title(
     } = p;
     let resolution = t.resolution;
     let (hwaccel, hwaccel_note) = match hw_decode {
-        Some(mode) => tools.probe_hwaccel_for(&t.info.path, mode, Some(encoder)).await,
+        Some(mode) => tools.probe_hwaccel_known(&t.info.path, mode, Some(encoder), t.info.video.as_ref()).await,
         None => (None, None),
     };
     let duration = t.info.duration_secs;
@@ -847,26 +847,14 @@ pub async fn build_bd(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send)) 
     // Probe all inputs concurrently (bounded by CPUs), collected by index so the error of the
     // first failing input in order is the one reported; dropping the JoinSet on cancel aborts them.
     let probed = cancellable(cancel, async {
-        let sem = Arc::new(tokio::sync::Semaphore::new(available_cpus().max(1)));
-        let mut set = tokio::task::JoinSet::new();
-        for (i, input) in opts.inputs.iter().enumerate() {
-            let (sem, ffprobe, input) = (sem.clone(), tools.ffprobe.clone(), input.clone());
-            set.spawn(async move {
-                let _permit = sem.acquire_owned().await.expect("semaphore is never closed");
-                (i, probe::probe(&ffprobe, &input).await)
-            });
-        }
-        let mut results: Vec<Option<_>> = opts.inputs.iter().map(|_| None).collect();
-        while let Some(joined) = set.join_next().await {
-            let (i, r) = joined.map_err(|e| BuildError::Internal(format!("probe task failed: {e}")))?;
-            results[i] = Some(r);
-        }
-        Ok::<_, BuildError>(results)
+        probe::probe_all(&tools.ffprobe, &opts.inputs, available_cpus())
+            .await
+            .map_err(|e| BuildError::Internal(format!("probe task failed: {e}")))
     })
     .await?;
     for (i, (input, probed)) in opts.inputs.iter().zip(probed).enumerate() {
         log(Event::Step(tf!(opts.ui_lang, "analyzing", path = input.display())));
-        let mut info = probed.expect("every input was probed")?;
+        let mut info = probed?;
         if info.video.is_none() {
             return Err(BuildError::Internal(format!("{}: contains no video stream", input.display())));
         }
@@ -1151,6 +1139,9 @@ pub async fn build_bd(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send)) 
     if plan.clamp == Clamp::Min {
         return Err(BuildError::DoesNotFit { disc: opts.disc, plan: Box::new(plan) });
     }
+    // Titles are encoded by ffmpeg straight into the muxer through a pipe (`mux_title` uses
+    // `ffmpeg_sink`), so no full-size intermediate exists next to the m2ts files: 1x.
+    crate::dvd::check_free_space(&work, plan.estimated_mb, 1.0)?;
     let profile = match opts.encoding_profile {
         EncodingProfile::Auto => String::new(),
         p => tf!(opts.ui_lang, "bitrate_profile", profile = p.label(), kbps = p.max_video_kbps_for(opts.disc)),

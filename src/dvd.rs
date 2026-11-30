@@ -1341,7 +1341,7 @@ async fn encode_title(p: EncodeTitleParams<'_>) -> Result<(TitleReport, Option<&
     let EncodeTitleParams { tools, title: t, work, video_kbps, two_pass, fast, hw_decode, tv, resolution, progress, sink } = p;
     let copy_video = t.copy_kbps.is_some();
     let hwaccel = match hw_decode.filter(|_| !copy_video) {
-        Some(mode) => tools.probe_hwaccel(&t.info.path, mode).await,
+        Some(mode) => tools.probe_hwaccel_known(&t.info.path, mode, None, t.info.video.as_ref()).await.0,
         None => None,
     };
     let audio: Vec<_> = t.audio.iter().map(|&a| &t.info.audio[a]).collect();
@@ -1423,6 +1423,55 @@ pub(crate) fn apply_selection(info: &mut MediaInfo, sel: &StreamSelection, label
         probe::apply_crop(info, c).map_err(fail)?;
     }
     info.audio_names = sel.audio_names.iter().filter(|(_, n)| !n.trim().is_empty()).map(|(&i, n)| (i, n.trim().chars().take(60).collect())).collect();
+    Ok(())
+}
+
+/// Free bytes for the current user on the volume holding `dir`; `None` when it cannot be
+/// determined (unsupported OS, network share that refuses the query) so the build is not blocked.
+#[cfg(windows)]
+pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
+    use windows::core::HSTRING;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let mut free = 0u64;
+    // SAFETY: `free` outlives the call and the path is a valid NUL-terminated wide string.
+    unsafe { GetDiskFreeSpaceExW(&HSTRING::from(dir.as_os_str()), Some(&mut free), None, None) }.ok()?;
+    Some(free)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is NUL-terminated and `st` is a valid out-pointer.
+    (unsafe { libc::statvfs(c.as_ptr(), &mut st) } == 0).then(|| st.f_bavail as u64 * st.f_frsize as u64)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub(crate) fn free_bytes(_dir: &Path) -> Option<u64> {
+    None
+}
+
+/// Pure decision: the build is short of space only when the free space is known and below `need`.
+fn short_of_space(need_bytes: u64, free: Option<u64>) -> bool {
+    free.is_some_and(|f| f < need_bytes)
+}
+
+/// Fails before encoding when the volume of `dir` cannot hold the intermediates. Titles are
+/// encoded to full-size intermediates that coexist with the muxed output, so `factor` (1.0 when
+/// streamed straight into the output, 2.0 when intermediates are kept) scales the planned size.
+pub(crate) fn check_free_space(dir: &Path, planned_mb: f64, factor: f64) -> Result<(), BuildError> {
+    let need = (planned_mb * factor * 1024.0 * 1024.0) as u64;
+    let free = free_bytes(dir);
+    if short_of_space(need, free) {
+        const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+        return Err(BuildError::Template(format!(
+            "Not enough free space on {}: {:.1} GB needed, {:.1} GB free",
+            dir.display(),
+            need as f64 / GB,
+            free.unwrap_or(0) as f64 / GB
+        )));
+    }
     Ok(())
 }
 
@@ -1606,26 +1655,14 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
     // Probe all inputs concurrently (bounded by CPUs), collected by index so the error of the
     // first failing input in order is the one reported; dropping the JoinSet on cancel aborts them.
     let probed = cancellable(cancel, async {
-        let sem = Arc::new(tokio::sync::Semaphore::new(available_cpus().max(1)));
-        let mut set = tokio::task::JoinSet::new();
-        for (i, input) in opts.inputs.iter().enumerate() {
-            let (sem, ffprobe, input) = (sem.clone(), tools.ffprobe.clone(), input.clone());
-            set.spawn(async move {
-                let _permit = sem.acquire_owned().await.expect("semaphore is never closed");
-                (i, probe::probe(&ffprobe, &input).await)
-            });
-        }
-        let mut results: Vec<Option<_>> = opts.inputs.iter().map(|_| None).collect();
-        while let Some(joined) = set.join_next().await {
-            let (i, r) = joined.map_err(|e| BuildError::Internal(format!("probe task failed: {e}")))?;
-            results[i] = Some(r);
-        }
-        Ok::<_, BuildError>(results)
+        probe::probe_all(&tools.ffprobe, &opts.inputs, available_cpus())
+            .await
+            .map_err(|e| BuildError::Internal(format!("probe task failed: {e}")))
     })
     .await?;
     for (i, (input, probed)) in opts.inputs.iter().zip(probed).enumerate() {
         log(Event::Step(tf!(opts.ui_lang, "analyzing", path = input.display())));
-        let mut info = probed.expect("every input was probed")?;
+        let mut info = probed?;
         let sel = opts.selections.get(i).cloned().unwrap_or_default();
         let label = sel.label.clone().filter(|l| !l.trim().is_empty()).unwrap_or_else(|| {
             input.file_stem().map_or_else(|| format!("Title {}", i + 1), |s| s.to_string_lossy().into_owned())
@@ -2274,6 +2311,14 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
     if plan.clamp == Clamp::Min {
         return Err(BuildError::DoesNotFit { disc: opts.disc, plan: Box::new(plan) });
     }
+    let count = titles.len();
+    let ts_count = groups.len();
+    // Streaming into VTS_xx_1.VOB keeps a titleset's titles in order, one after another. With fewer
+    // titlesets than job slots (e.g. 200 episodes merged into 3 titles) that leaves most cores idle,
+    // so then every title is its own job writing `<stem>.mpg`, muxed into the VOBs when authoring.
+    let stream = ts_count >= heavy_jobs || ts_count == count;
+    // Streaming writes the VOBs directly (1x); the per-title .mpg mode keeps them next to the VOBs (2x).
+    check_free_space(&work, plan.estimated_mb, if stream { 1.0 } else { 2.0 })?;
     let profile = match opts.encoding_profile {
         EncodingProfile::Auto => String::new(),
         p => tf!(opts.ui_lang, "bitrate_profile", profile = p.label(), kbps = p.max_video_kbps()),
@@ -2318,18 +2363,12 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
     }
 
     // 7. Encode titles directly into VTS_xx_1.VOB (independent titlesets in parallel) ---------------
-    let count = titles.len();
-    let ts_count = groups.len();
     let passes = match (opts.two_pass, opts.fast_encode) {
         (true, true) => tr(opts.ui_lang, "passes_2_fast"),
         (true, false) => tr(opts.ui_lang, "passes_2"),
         (false, true) => tr(opts.ui_lang, "passes_1_fast"),
         (false, false) => tr(opts.ui_lang, "passes_1"),
     };
-    // Streaming into VTS_xx_1.VOB keeps a titleset's titles in order, one after another. With fewer
-    // titlesets than job slots (e.g. 200 episodes merged into 3 titles) that leaves most cores idle,
-    // so then every title is its own job writing `<stem>.mpg`, muxed into the VOBs when authoring.
-    let stream = ts_count >= heavy_jobs || ts_count == count;
     let units: Vec<std::ops::Range<usize>> = if stream { groups.clone() } else { (0..count).map(|i| i..i + 1).collect() };
     let encode_jobs = heavy_jobs.min(units.len()).max(1);
     log(Event::Step(format!(
@@ -2630,6 +2669,13 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn short_of_space_blocks_only_on_known_shortage() {
+        assert!(short_of_space(100, Some(99)));
+        assert!(!short_of_space(100, Some(100)));
+        assert!(!short_of_space(100, None), "unknown free space must not block");
+    }
+
     #[test]
     fn menu_too_complex_is_typed_and_localised() {
         let e = BuildError::from(ToolError::MenuTooComplex { buttons: 12 });
