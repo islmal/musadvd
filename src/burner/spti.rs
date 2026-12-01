@@ -37,7 +37,7 @@ pub fn format_unit() -> [u8; 6] {
 /// FORMAT UNIT parameter list: 4-byte header + one 8-byte descriptor (`blocks`, format type).
 pub fn format_list(format_type: u8, blocks: u32) -> [u8; 12] {
     let mut l = [0u8; 12];
-    l[1] = 0x02; // immediate = 0, descriptor length 8
+    l[1] = 0x02; // IMMED: return at once, progress via TEST UNIT READY sense
     l[3] = 8;
     l[4..8].copy_from_slice(&blocks.to_be_bytes());
     l[8] = format_type << 2;
@@ -403,6 +403,8 @@ mod win {
         fn exec(&self, cdb: &[u8], dir: DataDir, buf: &mut [u8], timeout_s: u32) -> Result<ScsiResult, BurnError> {
             let mut sense = [0u8; 18];
             let mut fetched = 0u32;
+            // IMAPI answers E_INVALIDARG to any timeout over an hour (measured: 3600 ok, 7200 not).
+            let timeout_s = timeout_s.min(3600);
             let r = unsafe {
                 match dir {
                     DataDir::None => self.ex.SendCommandNoData(cdb, &mut sense, timeout_s),
