@@ -164,17 +164,17 @@ pub fn build_sup_from_pictures(pictures: &[Picture], canvas_size: (u32, u32), fp
         // Windows of the run's last display set, for its clear set.
         let mut windows: Vec<Rect> = Vec::new();
 
-        if let Some(split) = split_windows(run, canvas_size) {
-            // Lines at the top and the bottom: one epoch with a window and an object for each,
-            // and later sets re-send only the object that changed. A single window would make
-            // every change a new epoch that clears and re-decodes both lines (the unchanged one
+        if let Some((cut, split)) = split_windows(run, canvas_size) {
+            // Lines in two separate rows: one epoch with a window and an object for each, and
+            // later sets re-send only the object that changed. A single window would make every
+            // change a new epoch that clears and re-decodes both lines (the unchanged one
             // flashes on players while rapid cues change the other).
             let groups: Vec<[Vec<&Picture>; 2]> = run
                 .iter()
                 .map(|iv| {
                     let mut g: [Vec<&Picture>; 2] = [Vec::new(), Vec::new()];
                     for &p in &iv.active {
-                        g[group(p, h)].push(p);
+                        g[group(p, cut)].push(p);
                     }
                     g
                 })
@@ -326,29 +326,39 @@ pub fn build_sup_from_pictures(pictures: &[Picture], canvas_size: (u32, u32), fp
 /// Window / object rectangle: x, y, width, height.
 type Rect = (u32, u32, u32, u32);
 
-/// 0 for a picture in the upper half of a `canvas_h` frame, 1 for the lower half.
-fn group(p: &Picture, canvas_h: u32) -> usize {
-    usize::from(p.y + p.image.height() / 2 >= canvas_h / 2)
+/// 0 for a picture above the row `cut`, 1 for one starting at or below it.
+fn group(p: &Picture, cut: u32) -> usize {
+    usize::from(p.y >= cut)
 }
 
-/// Top and bottom windows for `run` when it shows lines in both halves at once and their areas
-/// (over the whole run) do not overlap; `None` keeps the single-window encoding.
-fn split_windows(run: &[Interval<'_>], (cw, ch): (u32, u32)) -> Option<[Rect; 2]> {
-    let mut boxes: [Option<(u32, u32, u32, u32)>; 2] = [None, None]; // x0, y0, x1, y1
-    let mut both = false;
-    for iv in run {
-        let mut seen = [false; 2];
-        for p in &iv.active {
-            let g = group(p, ch);
-            seen[g] = true;
-            let r = (p.x, p.y, (p.x + p.image.width()).min(cw), (p.y + p.image.height()).min(ch));
-            boxes[g] = Some(boxes[g].map_or(r, |b| (b.0.min(r.0), b.1.min(r.1), b.2.max(r.2), b.3.max(r.3))));
+/// Split of `run` into an upper and a lower window at a row no picture crosses, when lines on
+/// both sides are on screen at once: (cut row, [upper, lower]). The lowest such row wins, so the
+/// bottom line stands alone also when the changing cues are stacked right above it (not only
+/// top vs bottom of the screen). `None` keeps the single-window encoding.
+fn split_windows(run: &[Interval<'_>], (cw, ch): (u32, u32)) -> Option<(u32, [Rect; 2])> {
+    let mut cuts: Vec<u32> = run.iter().flat_map(|iv| iv.active.iter().map(|p| p.y)).collect();
+    cuts.sort_unstable_by(|a, b| b.cmp(a));
+    cuts.dedup();
+    cuts.into_iter().find_map(|cut| {
+        let mut boxes: [Option<(u32, u32, u32, u32)>; 2] = [None, None]; // x0, y0, x1, y1
+        let mut both = false;
+        for iv in run {
+            let mut seen = [false; 2];
+            for p in &iv.active {
+                if p.y < cut && p.y + p.image.height() > cut {
+                    return None;
+                }
+                let g = group(p, cut);
+                seen[g] = true;
+                let r = (p.x, p.y, (p.x + p.image.width()).min(cw), (p.y + p.image.height()).min(ch));
+                boxes[g] = Some(boxes[g].map_or(r, |b| (b.0.min(r.0), b.1.min(r.1), b.2.max(r.2), b.3.max(r.3))));
+            }
+            both |= seen[0] && seen[1];
         }
-        both |= seen[0] && seen[1];
-    }
-    let (t, b) = (boxes[0]?, boxes[1]?);
-    let rect = |r: (u32, u32, u32, u32)| (r.0, r.1, r.2 - r.0, r.3 - r.1);
-    (both && t.3 <= b.1 && t.2 > t.0 && b.2 > b.0).then(|| [rect(t), rect(b)])
+        let (t, b) = (boxes[0]?, boxes[1]?);
+        let rect = |r: (u32, u32, u32, u32)| (r.0, r.1, r.2 - r.0, r.3 - r.1);
+        (both && t.3 <= b.1 && t.2 > t.0 && b.2 > b.0).then(|| (cut, [rect(t), rect(b)]))
+    })
 }
 
 /// Up to 254 colours of `images` (the most frequent first chosen), brightest first.
@@ -597,6 +607,18 @@ mod tests {
         for p in during {
             assert!(p.y < 300 && p.y + p.image.height() > 800, "top and bottom in one picture: y={} h={}", p.y, p.image.height());
         }
+
+        // Rapid cues at the bottom too: stacked right above the steady line, which still gets
+        // its own window (the split row follows the stack, not the middle of the screen).
+        let mut cues = vec![cue(1.0, 4.0, &["Bottom dialogue"])];
+        cues.extend((0..10).map(|i| {
+            let s = 1.5 + i as f64 * 0.15;
+            cue(s, s + 0.15, &[&format!("Rapid {}/10", i + 1)])
+        }));
+        let segs = parse(&build_sup(&cues, &canvas, (24000, 1001)));
+        let epochs = segs.iter().filter(|s| s.0 == 0x16 && s.3[7] == 0x80).count();
+        let ods = |id: u8| segs.iter().filter(|s| s.0 == 0x15 && s.3[1] == id && s.3[3] & 0x80 != 0).count();
+        assert_eq!((epochs, ods(1), ods(0)), (1, 1, 10));
     }
 
     #[test]
