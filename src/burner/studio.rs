@@ -754,6 +754,33 @@ pub fn erase(ctx: &Ctx, drive: &DriveInfo, full: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Formats the BD-RE in `drive`, with or without spare areas per the write settings; its content
+/// is lost. Without spare areas this takes seconds; with them the drive may certify for an hour.
+pub fn format_bd_re(ctx: &Ctx, drive: &DriveInfo) -> Result<(), String> {
+    let t = transport(drive, &ctx.settings.io).map_err(|e| e.to_string())?;
+    let _standby = ctx.settings.general.prevent_standby.then(power::StandbyGuard::new);
+    let direct = super::mmcwrite::DirectOptions::from_settings(&ctx.settings.write, &ctx.settings.io);
+    let spare = if direct.prefer_no_spare { "without" } else { "with" };
+    ctx.log(format!("Formatting the BD-RE in {} {spare} spare areas.", drive.name));
+    let started = Instant::now();
+    let emit = |fraction: f64| {
+        (ctx.emit)(Event::Progress(Progress {
+            phase: "formatting".into(),
+            fraction,
+            lba: 0,
+            total: 0,
+            speed_x: 0.0,
+            ring: 0,
+            device: None,
+            eta_secs: remaining(started, fraction),
+            message: "Formatting BD-RE …".into(),
+        }))
+    };
+    super::mmcwrite::format_bd_re(&*t, &direct, &ctx.cancel, &mut |f| emit(f as f64)).map_err(|e| e.to_string())?;
+    ctx.log(format!("Disc formatted in {} s.", started.elapsed().as_secs()));
+    Ok(())
+}
+
 /// Reads the disc in `drive` into `out` (split and layout file from the settings).
 pub fn read(ctx: &Ctx, drive: &DriveInfo, out: &Path) -> Result<Outcome, String> {
     let (s, r) = (&ctx.settings, &ctx.settings.read);

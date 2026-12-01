@@ -439,12 +439,23 @@ function viewErase(host: Host, rerender: () => void): HTMLElement {
       [{ label: t("studio.views.abbrechen") }, { label: t("studio.views.eraseStart"), primary: true, onClick: () => host.run(t("studio.views.eraseTitle"), () => api.erase(d.id, full)) }],
     );
   });
+  const format = el("button", { class: "btn" }, t("studio.views.formatBdRe"));
+  format.addEventListener("click", () => {
+    const d = host.drive();
+    if (!d) return host.note(t("studio.views.bitteEinLaufwerkWaehlen"));
+    modal(
+      t("studio.views.formatConfirmTitle"),
+      el("p", {}, t("studio.views.formatConfirmText")),
+      [{ label: t("studio.views.abbrechen") }, { label: t("studio.views.formatBdRe"), primary: true, onClick: () => host.run(t("studio.views.formatTitle"), () => api.formatBdRe(d.id)) }],
+    );
+  });
   return el(
     "div",
     {},
     el("div", { class: "opt-group" }, radio(false, t("studio.views.eraseQuick"), t("studio.views.eraseQuickHint")), radio(true, t("studio.views.eraseFull"), t("studio.views.eraseFullHint"))),
     el("p", { class: "hint" }, `⚠ ${t("studio.views.eraseWarning")}`),
     actionBar(go),
+    el("div", { class: "opt-group" }, el("p", { class: "hint" }, t("studio.views.formatHint")), format),
   );
 }
 
