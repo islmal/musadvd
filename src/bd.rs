@@ -1292,12 +1292,18 @@ pub async fn build_bd(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send)) 
                 subs: (0..layout.subs.len()).map(|k| encoder::subtitle_file(&t.stem, k, SUB_EXT)).collect(),
                 rate: t.rate,
                 audio_kinds: t.audio_outs(&layout).iter().map(|o| o.kind()).collect(),
+                audio_langs: t.audio_streams(&layout).into_iter().map(|a| a.and_then(|a| a.language.clone())).collect(),
+                sub_langs: (0..layout.subs.len())
+                    .map(|k| match t.sub_for(k) {
+                        Some(TitleSub::Embedded(s)) => s.language.clone(),
+                        Some(TitleSub::External(ext, _)) => ext.language.clone(),
+                        None => None,
+                    })
+                    .collect(),
                 resolution: t.resolution,
                 copy_vbv: t.copy_kbps.map(|_| copy_vbv),
             })
             .collect(),
-        audio_langs: layout.audio_langs.clone(),
-        sub_tracks: layout.subs.clone(),
     };
     let menu_count = menus.as_ref().map_or(0, |m| m.count);
     log(Event::Phase(BuildPhase::Authoring));
