@@ -360,13 +360,14 @@ impl Recorder {
         }));
     }
 
-    /// Sends the last samples and returns all of them.
-    fn finish(&self) -> Vec<Sample> {
+    /// Sends the last samples and returns all of them with their real mean spacing in ms.
+    fn finish(&self) -> (Vec<Sample>, u32) {
         let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
         if !live.batch.is_empty() {
             (self.emit)(Event::Graph(std::mem::take(&mut live.batch)));
         }
-        self.sampler.lock().unwrap_or_else(|e| e.into_inner()).samples().to_vec()
+        let sampler = self.sampler.lock().unwrap_or_else(|e| e.into_inner());
+        (sampler.samples().to_vec(), sampler.mean_interval_ms())
     }
 }
 
@@ -627,8 +628,7 @@ pub fn write(ctx: &Ctx, job: &WriteJob, make_source: &(dyn Fn() -> Result<Box<dy
             });
             burn_dispatch(ctx, &job.drive, source, speed, &options, tx)
         });
-        let samples = rec.finish();
-        let sample_ms = s.graph.sample_ms;
+        let (samples, sample_ms) = rec.finish();
         let graph = save_graph(
             ctx,
             GraphInfo {
@@ -808,7 +808,7 @@ pub fn read(ctx: &Ctx, drive: &DriveInfo, out: &Path) -> Result<Outcome, String>
         let f = p.lba as f64 / p.total.max(1) as f64;
         rec.progress("reading", f, p.total, remaining(started, f), &format!("Reading disc … ({} bad sectors)", p.bad));
     });
-    let samples = rec.finish();
+    let (samples, sample_ms) = rec.finish();
     match result {
         Ok(report) => {
             let graph = save_graph(
@@ -828,7 +828,7 @@ pub fn read(ctx: &Ctx, drive: &DriveInfo, out: &Path) -> Result<Outcome, String>
                     seconds: started.elapsed().as_secs(),
                 },
                 &samples,
-                s.graph.sample_ms,
+                sample_ms,
             );
             #[allow(clippy::drop_non_drop)] // the guard has a real Drop on Windows only
             drop(_lock);
@@ -871,7 +871,7 @@ pub fn verify(ctx: &Ctx, drive: &DriveInfo, image: Option<&Path>) -> Result<Outc
         Some(i) => verifier::verify(&mut *disc, i.as_mut(), &opts, &ctx.cancel, &mut progress),
         None => verifier::read_check(&mut *disc, &opts, &ctx.cancel, &mut progress),
     };
-    let samples = rec.finish();
+    let (samples, sample_ms) = rec.finish();
     let report = match result {
         Ok(r) => r,
         Err(VerifyError::Cancelled) => return Ok(Outcome::cancelled()),
@@ -894,7 +894,7 @@ pub fn verify(ctx: &Ctx, drive: &DriveInfo, image: Option<&Path>) -> Result<Outc
             seconds: started.elapsed().as_secs(),
         },
         &samples,
-        s.graph.sample_ms,
+        sample_ms,
     );
     #[allow(clippy::drop_non_drop)] // the guard has a real Drop on Windows only
     drop(_lock);
