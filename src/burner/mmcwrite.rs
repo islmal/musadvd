@@ -165,6 +165,12 @@ pub(crate) fn format_capacities(b: &[u8]) -> Vec<(u32, u8)> {
     b.get(4..4 + n).unwrap_or(&[]).as_chunks::<8>().0.iter().map(|d| (u32::from_be_bytes([d[0], d[1], d[2], d[3]]), d[4] >> 2)).collect()
 }
 
+/// READ FORMAT CAPACITIES says the disc was never formatted: descriptor type 01b in the
+/// current/maximum capacity descriptor (a virgin BD-RE or DVD+RW).
+pub(crate) fn is_unformatted(b: &[u8]) -> bool {
+    b.get(3).is_some_and(|&n| n >= 8) && b.get(8).is_some_and(|d| d & 0x03 == 0x01)
+}
+
 /// The commands with retry, cancel and optional data.
 struct Drive<'a> {
     t: &'a dyn ScsiTransport,
@@ -231,12 +237,16 @@ impl Drive<'_> {
     }
 
     /// Waits until the drive is ready again (after FORMAT UNIT).
-    fn wait_ready(&self) -> Result<(), BurnError> {
+    fn wait_ready(&self, on_progress: &mut dyn FnMut(f32)) -> Result<(), BurnError> {
         let start = Instant::now();
         loop {
             let r = self.t.exec(&spti::test_unit_ready(), DataDir::None, &mut [], 30)?;
             if r.ok() {
+                on_progress(1.0);
                 return Ok(());
+            }
+            if let Some(p) = r.sense.and_then(|s| s.progress) {
+                on_progress(p);
             }
             if !r.sense.is_some_and(|s| s.recoverable()) || start.elapsed() > Duration::from_secs(4 * 3600) {
                 return r.into_result("Formatting").map(|_| ());
@@ -331,6 +341,39 @@ pub fn burn_direct_with(
     Ok(())
 }
 
+/// FORMAT UNIT with the type `kind` takes (`caps` from READ FORMAT CAPACITIES), then waits until
+/// the drive is ready. BD-RE without spare areas (0x31) formats in seconds; with spare areas
+/// (0x30) the drive may certify the disc for much longer.
+fn format_disc(drive: &Drive<'_>, kind: Kind, caps: &[(u32, u8)], on_progress: &mut dyn FnMut(f32)) -> Result<(), BurnError> {
+    let ftype = match kind {
+        Kind::BdRe if drive.o.prefer_no_spare => 0x31,
+        Kind::BdRe => 0x30,
+        Kind::DvdPlusRw => 0x26,
+        _ => 0x13,
+    };
+    let blocks = caps.iter().skip(1).find(|c| c.1 == ftype).map(|c| c.0).ok_or_else(|| {
+        BurnError::Unsupported(format!("the drive does not offer format {ftype:#04X} for this disc"))
+    })?;
+    on_progress(0.0);
+    let mut list = spti::format_list(ftype, blocks);
+    drive.send("FORMAT UNIT", &spti::format_unit(), DataDir::ToDevice, &mut list, 7200)?;
+    drive.wait_ready(on_progress)
+}
+
+/// Formats the BD-RE in `t` (spare areas per `direct.prefer_no_spare`), erasing its content.
+/// Any other disc is refused.
+pub fn format_bd_re(t: &dyn ScsiTransport, direct: &DirectOptions, cancel: &AtomicBool, on_progress: &mut dyn FnMut(f32)) -> Result<(), BurnError> {
+    let drive = Drive { t, o: direct, cancel };
+    let cfg = drive.query("GET CONFIGURATION", &spti::get_configuration(0, 0, 8), 8)?;
+    match cfg.get(6..8).map_or(0, |p| u16::from_be_bytes([p[0], p[1]])) {
+        0x0043 => {}
+        0x0000 => return Err(BurnError::NoMedia),
+        p => return Err(BurnError::Unsupported(format!("Only BD-RE discs can be formatted here, not {}", spti::profile_name(p)))),
+    }
+    let caps = format_capacities(&drive.query("READ FORMAT CAPACITIES", &spti::read_format_capacities(252), 252)?);
+    format_disc(&drive, Kind::BdRe, &caps, on_progress)
+}
+
 fn write_disc(
     drive: &Drive<'_>,
     source: Box<dyn SectorSource>,
@@ -365,7 +408,8 @@ fn write_disc(
     if !kind.random_writable() && !blank {
         return Err(BurnError::Unsupported(format!("the {} is not blank", spti::profile_name(profile))));
     }
-    let caps = format_capacities(&drive.query("READ FORMAT CAPACITIES", &spti::read_format_capacities(252), 252)?);
+    let raw_caps = drive.query("READ FORMAT CAPACITIES", &spti::read_format_capacities(252), 252)?;
+    let caps = format_capacities(&raw_caps);
     let mut capacity = caps.first().map_or(0, |c| c.0 as u64);
     if capacity == 0 {
         if let Ok(track_info) = drive.query("READ TRACK INFORMATION", &spti::read_track_information(1, 1, 48), 48) {
@@ -387,20 +431,9 @@ fn write_disc(
     }
     let mut feed = Feed::new(source, options);
 
-    if o.format && kind.random_writable() {
-        let ftype = match kind {
-            Kind::BdRe if o.prefer_no_spare => 0x31,
-            Kind::BdRe => 0x30,
-            Kind::DvdPlusRw => 0x26,
-            _ => 0x13,
-        };
-        let blocks = caps.iter().skip(1).find(|c| c.1 == ftype).map(|c| c.0).ok_or_else(|| {
-            BurnError::Unsupported(format!("the drive does not offer format {ftype:#04X} for this disc"))
-        })?;
-        progress(tx, BurnPhase::Formatting, 0.0, "Formatting disc …");
-        let mut list = spti::format_list(ftype, blocks);
-        drive.send("FORMAT UNIT", &spti::format_unit(), DataDir::ToDevice, &mut list, 7200)?;
-        drive.wait_ready()?;
+    // A virgin BD-RE cannot be written before its first FORMAT UNIT.
+    if kind.random_writable() && (o.format || (kind == Kind::BdRe && is_unformatted(&raw_caps))) {
+        format_disc(drive, kind, &caps, &mut |f| progress(tx, BurnPhase::Formatting, f as f64, "Formatting disc …"))?;
     }
     if kind == Kind::DvdMinus {
         set_write_parameters(drive)?;
@@ -662,6 +695,8 @@ mod tests {
         capacity: u32,
         /// (blocks, format type) offered by READ FORMAT CAPACITIES after the capacity descriptor.
         formats: Vec<(u32, u8)>,
+        /// READ FORMAT CAPACITIES reports a never-formatted disc (descriptor type 01b).
+        unformatted: bool,
         sent: RefCell<Vec<Vec<u8>>>,
         write_errors: RefCell<VecDeque<Sense>>,
         /// Raise the cancel flag after this many WRITE(10).
@@ -686,6 +721,7 @@ mod tests {
                 disc_status: 0,
                 capacity: 2_000_000,
                 formats: vec![],
+                unformatted: false,
                 sent: RefCell::new(vec![]),
                 write_errors: RefCell::new(VecDeque::new()),
                 cancel_after: None,
@@ -742,7 +778,7 @@ mod tests {
                 }
                 0x23 => {
                     let mut b = vec![0u8; 4];
-                    let mut d = vec![(self.capacity, 0x02u8)];
+                    let mut d = vec![(self.capacity, if self.unformatted { 0x01u8 } else { 0x02 })];
                     d.extend(self.formats.iter().map(|&(n, t)| (n, t << 2)));
                     for (n, t) in d {
                         b.extend(n.to_be_bytes());
@@ -884,6 +920,33 @@ mod tests {
         let e = burn(&f, 10, &b, &DirectOptions { test_mode: true, ..d }, &AtomicBool::new(false)).unwrap_err();
         assert!(matches!(e, BurnError::Unsupported(_)), "{e}");
         assert_eq!(f.ops(), [0x1E, 0x46, 0x1E], "nothing but lock, query and unlock");
+    }
+
+    #[test]
+    fn virgin_bd_re_is_formatted_before_writing() {
+        let (b, d) = opts();
+        let f = Fake { unformatted: true, formats: vec![(11_826_176, 0x30), (11_900_000, 0x31)], ..Fake::new(0x43) };
+        burn(&f, 40, &b, &d, &AtomicBool::new(false)).unwrap();
+        assert_eq!(f.ops(), [0x1E, 0x46, 0x51, 0x23, 0x04, 0x00, 0x2A, 0x2A, 0x35, 0x1E], "format, wait for ready, write");
+        assert_eq!(f.format_list.borrow()[8], 0x31 << 2, "the no-spare default");
+        // An already formatted BD-RE is written in place.
+        let f = Fake { formats: vec![(11_900_000, 0x31)], ..Fake::new(0x43) };
+        burn(&f, 40, &b, &d, &AtomicBool::new(false)).unwrap();
+        assert!(!f.ops().contains(&0x04));
+    }
+
+    #[test]
+    fn format_bd_re_formats_only_bd_re() {
+        let d = DirectOptions { retry_pause: Duration::ZERO, ..DirectOptions::default() };
+        let no = AtomicBool::new(false);
+        let f = Fake { formats: vec![(11_826_176, 0x30), (11_900_000, 0x31)], ..Fake::new(0x43) };
+        let mut seen = vec![];
+        format_bd_re(&f, &DirectOptions { prefer_no_spare: false, ..d.clone() }, &no, &mut |p| seen.push(p)).unwrap();
+        assert_eq!(f.ops(), [0x46, 0x23, 0x04, 0x00]);
+        assert_eq!(f.format_list.borrow()[8], 0x30 << 2);
+        assert_eq!(seen.last(), Some(&1.0));
+        let e = format_bd_re(&Fake::new(0x1B), &d, &no, &mut |_| {}).unwrap_err();
+        assert!(matches!(e, BurnError::Unsupported(_)), "{e}");
     }
 
     #[test]
