@@ -230,14 +230,42 @@ pub fn build_sup_from_pictures(pictures: &[Picture], canvas_size: (u32, u32), fp
 /// `.sup` of `cues` on `canvas` for a video of `fps`; cue times snap to video frames.
 pub fn build_sup(cues: &[Cue], canvas: &Canvas, fps: (u32, u32)) -> Vec<u8> {
     // Indexed par_iter keeps cue order on collect.
-    let pictures: Vec<Picture> = cues
+    let mut pictures: Vec<Picture> = cues
         .par_iter()
         .filter_map(|cue| {
             let (image, x, y) = render_cue_on(canvas, &cue.lines)?;
             Some(Picture { start: cue.start, end: cue.end, forced: false, x, y, image })
         })
         .collect();
+    stack_overlapping(&mut pictures, canvas.size.1);
     build_sup_from_pictures(&pictures, canvas.size, fps)
+}
+
+/// Moves each cue off the earlier cues it would cover while both are on screen, the way players
+/// stack simultaneous lines: away from the edge it is anchored to (up in the lower half, down in
+/// the upper half). Every cue is rendered at its own anchor, so two bottom cues at once would
+/// otherwise be drawn into the same rows. A cue keeps its place for its whole duration.
+fn stack_overlapping(pictures: &mut [Picture], canvas_h: u32) {
+    let mut order: Vec<usize> = (0..pictures.len()).collect();
+    order.sort_by(|&a, &b| pictures[a].start.total_cmp(&pictures[b].start));
+    for (n, &i) in order.iter().enumerate() {
+        let (w, h) = pictures[i].image.dimensions();
+        let up = pictures[i].y + h / 2 > canvas_h / 2;
+        loop {
+            let p = &pictures[i];
+            let hit = order[..n].iter().map(|&j| &pictures[j]).find(|q| {
+                q.start < p.end && p.start < q.end
+                    && q.x < p.x + w && p.x < q.x + q.image.width()
+                    && q.y < p.y + h && p.y < q.y + q.image.height()
+            });
+            let Some(q) = hit else { break };
+            let to = if up { q.y.checked_sub(h) } else { Some(q.y + q.image.height()).filter(|y| y + h <= canvas_h) };
+            match to {
+                Some(y) => pictures[i].y = y,
+                None => break, // no room left on screen: stays where it is
+            }
+        }
+    }
 }
 
 /// Number of display sets (END segments) in a `.sup` stream; stops at the first malformed segment.
@@ -342,6 +370,36 @@ mod tests {
         assert_eq!(segs.len(), 8);
         assert!(segs[0].2 > 0 && segs[0].1 > segs[0].2);
         assert_eq!(&segs[0].3[..5], &[0x05, 0x00, 0x02, 0xD0, 0x70]);
+    }
+
+    #[test]
+    fn simultaneous_cues_at_one_edge_stack_instead_of_overdrawing() {
+        let canvas = Canvas::hd(1920, 1080);
+        let place = |cues: &[Cue]| {
+            let mut p: Vec<Picture> = cues
+                .iter()
+                .map(|c| {
+                    let (image, x, y) = render_cue_on(&canvas, &c.lines).unwrap();
+                    Picture { start: c.start, end: c.end, forced: false, x, y, image }
+                })
+                .collect();
+            stack_overlapping(&mut p, 1080);
+            p
+        };
+        // Bottom: B starts while A is up and moves above it; A stays at its anchor.
+        let alone = place(&[cue(1.0, 4.0, &["A"])]);
+        let p = place(&[cue(1.0, 4.0, &["A"]), cue(2.0, 5.0, &["B"])]);
+        assert_eq!(p[0].y, alone[0].y);
+        assert_eq!(p[1].y + p[1].image.height(), p[0].y, "B sits right above A");
+        // Top: the later cue goes below.
+        let p = place(&[cue(1.0, 4.0, &["{\\an8}A"]), cue(2.0, 5.0, &["{\\an8}B"])]);
+        assert_eq!(p[1].y, p[0].y + p[0].image.height());
+        // Back-to-back cues (end == next start) and top/bottom pairs do not move.
+        let p = place(&[cue(1.0, 2.0, &["A"]), cue(2.0, 3.0, &["B"]), cue(1.0, 3.0, &["{\\an8}T"])]);
+        assert_eq!((p[0].y, p[1].y), (alone[0].y, alone[0].y));
+        // Three at once climb one above the other.
+        let p = place(&[cue(1.0, 4.0, &["A"]), cue(1.5, 4.0, &["B"]), cue(2.0, 4.0, &["C"])]);
+        assert!(p[2].y + p[2].image.height() <= p[1].y && p[1].y + p[1].image.height() <= p[0].y);
     }
 
     #[test]
