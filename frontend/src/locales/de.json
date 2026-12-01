@@ -1114,7 +1114,6 @@
  "engine.bd_menu_progress": "Menüs kodieren ({done}/{total})",
  "engine.bd_pgs_crop_warn": "{label}: Bild-Untertitel (PGS) behalten bei Zuschnitt ihre Position im Originalbild und können verschoben erscheinen",
  "engine.bd_sub_unsupported": "{label}: Untertitel #{index} ({codec}) wird auf Blu-ray nicht unterstützt, übersprungen",
- "engine.bd_sub_kind_mismatch": "{label}: Untertitel #{index} hat eine andere Art (Text/Bild) als Spur {track} der Disc und wird übersprungen",
  "engine.bd_summary": "{medium} {res} {w}×{h}, {n} Playlist(s) mit eigener Bildrate; {audio} Tonspur(en), {subs} Untertitelspur(en)",
  "engine.bd_title_fps": "{title}: {fps} Bilder/s{suffix}",
  "engine.bd_fake_interlaced": " (als 1080i markiert)",

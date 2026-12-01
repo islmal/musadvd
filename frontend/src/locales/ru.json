@@ -1114,7 +1114,6 @@
  "engine.bd_menu_progress": "Кодирование меню ({done}/{total})",
  "engine.bd_pgs_crop_warn": "{label}: растровые субтитры (PGS) сохраняют свою позицию из оригинальной картинки при обрезке и могут выглядеть смещенными",
  "engine.bd_sub_unsupported": "{label}: субтитры #{index} ({codec}) не поддерживаются на Blu-ray, пропущено",
- "engine.bd_sub_kind_mismatch": "{label}: субтитры #{index} имеют другой тип (текст/растр), чем дорожка диска {track} и будут пропущены",
  "engine.bd_summary": "{medium} {res} {w}×{h}, {n} плейлист(ов) со своей частотой кадров; {audio} аудиодорожек, {subs} дорожек субтитров",
  "engine.bd_title_fps": "{title}: {fps} кадр/с{suffix}",
  "engine.bd_fake_interlaced": " (помечено как 1080i)",

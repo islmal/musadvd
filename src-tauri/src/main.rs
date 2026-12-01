@@ -1902,7 +1902,7 @@ mod tests {
             bit_rate: Some(640_000),
             sample_rate: Some(48_000),
             profile: None,
-            bits_per_raw_sample: None,
+            delay_secs: 0.0, bits_per_raw_sample: None,
         };
         let p = audio_plans(&ac3, "Spanisch - Latino", TrackLabelMode::SmartMetadata, 0);
         // The label carries the plan's own layout: the DVD plan is 5.1 AC-3 too, LPCM on AVCHD is stereo.

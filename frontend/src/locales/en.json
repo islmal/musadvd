@@ -1114,7 +1114,6 @@
  "engine.bd_menu_progress": "Encoding menus ({done}/{total})",
  "engine.bd_pgs_crop_warn": "{label}: bitmap subtitles (PGS) keep their position in the original picture when cropped and may appear shifted",
  "engine.bd_sub_unsupported": "{label}: subtitle #{index} ({codec}) is not supported on Blu-ray, skipped",
- "engine.bd_sub_kind_mismatch": "{label}: subtitle #{index} is of a different kind (text/bitmap) than disc track {track} and is skipped",
  "engine.bd_summary": "{medium} {res} {w}×{h}, {n} playlist(s) with their own frame rate; {audio} audio track(s), {subs} subtitle track(s)",
  "engine.bd_title_fps": "{title}: {fps} fps{suffix}",
  "engine.bd_fake_interlaced": " (flagged as 1080i)",
