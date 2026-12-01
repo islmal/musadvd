@@ -124,107 +124,271 @@ pub fn build_sup_from_pictures(pictures: &[Picture], canvas_size: (u32, u32), fp
     let plane = ticks(w as u64 * h as u64, 32_000_000);
     let mut out = Vec::new();
     let mut number = 0u16;
-    let mut pcs = |state: u8, objects: &[(u16, u16)]| {
+    // objects: (object/window id, x, y), not cropped.
+    let mut pcs = |state: u8, objects: &[(u8, u16, u16)]| {
         let mut p = Vec::new();
         p.extend((w as u16).to_be_bytes());
         p.extend((h as u16).to_be_bytes());
         p.extend([code]);
         p.extend(number.to_be_bytes());
         p.extend([state, 0, 0, objects.len() as u8]);
-        for &(x, y) in objects {
-            p.extend([0, 0, 0, 0]); // object 0, window 0, not cropped
+        for &(id, x, y) in objects {
+            p.extend([0, id, id, 0]);
             p.extend(x.to_be_bytes());
             p.extend(y.to_be_bytes());
         }
         number = number.wrapping_add(1);
         p
     };
-    let wds = |x: u16, y: u16, ww: u16, wh: u16| {
-        let mut p = vec![1, 0];
-        for v in [x, y, ww, wh] {
-            p.extend(v.to_be_bytes());
+    // windows: (x, y, w, h), numbered from 0.
+    let wds = |windows: &[Rect]| {
+        let mut p = vec![windows.len() as u8];
+        for (id, r) in windows.iter().enumerate() {
+            p.push(id as u8);
+            for v in [r.0, r.1, r.2, r.3] {
+                p.extend((v as u16).to_be_bytes());
+            }
         }
         p
     };
     let mut prev_end_pts = 0u32;
-    for (idx, iv) in intervals.iter().enumerate() {
-        let (img, x, y): (Cow<'_, image::RgbaImage>, u32, u32) = if iv.active.len() == 1 {
-            let p = iv.active[0];
-            (Cow::Borrowed(&p.image), p.x, p.y)
-        } else {
-            let Some((img, x, y)) = composite_pictures(&iv.active, canvas_size) else {
-                continue;
-            };
-            (Cow::Owned(img), x, y)
-        };
-        let (start, end) = (iv.start, iv.end);
-        let (iw, ih) = (img.width() as usize, img.height() as usize);
-        if iw == 0 || ih == 0 {
-            continue;
+    let mut next = 0;
+    while next < intervals.len() {
+        // A run: back-to-back intervals, cleared only after the last one.
+        let mut j = next + 1;
+        while j < intervals.len() && intervals[j].start == intervals[j - 1].end {
+            j += 1;
         }
+        let run = &intervals[next..j];
+        next = j;
+        // Windows of the run's last display set, for its clear set.
+        let mut windows: Vec<Rect> = Vec::new();
 
-        // Collect distinct non-transparent colors (up to 254)
-        let mut palette_colors: Vec<[u8; 4]> = Vec::new();
-        for p in img.pixels() {
-            if p.0[3] > 0 && !palette_colors.contains(&p.0) {
-                palette_colors.push(p.0);
-                if palette_colors.len() >= 254 {
-                    break;
+        if let Some(split) = split_windows(run, canvas_size) {
+            // Lines at the top and the bottom: one epoch with a window and an object for each,
+            // and later sets re-send only the object that changed. A single window would make
+            // every change a new epoch that clears and re-decodes both lines (the unchanged one
+            // flashes on players while rapid cues change the other).
+            let groups: Vec<[Vec<&Picture>; 2]> = run
+                .iter()
+                .map(|iv| {
+                    let mut g: [Vec<&Picture>; 2] = [Vec::new(), Vec::new()];
+                    for &p in &iv.active {
+                        g[group(p, h)].push(p);
+                    }
+                    g
+                })
+                .collect();
+            let same = |a: &[&Picture], b: &[&Picture]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| std::ptr::eq(*x, *y));
+            // Window-sized bitmap of every object that (re)appears.
+            let bitmaps: Vec<[Option<image::RgbaImage>; 2]> = groups
+                .iter()
+                .enumerate()
+                .map(|(k, g)| {
+                    std::array::from_fn(|s| {
+                        let changed = !g[s].is_empty() && (k == 0 || !same(&g[s], &groups[k - 1][s]));
+                        changed.then(|| {
+                            let r = split[s];
+                            let mut img = image::RgbaImage::new(r.2, r.3);
+                            for p in &g[s] {
+                                image::imageops::overlay(&mut img, &p.image, p.x as i64 - r.0 as i64, p.y as i64 - r.1 as i64);
+                            }
+                            img
+                        })
+                    })
+                })
+                .collect();
+            // One palette for the epoch: an unchanged object keeps its indices.
+            let palette = shared_palette(bitmaps.iter().flatten().flatten());
+            let mut pds = vec![0, 0, 0, 16, 128, 128, 0];
+            for (i, c) in palette.iter().enumerate() {
+                let [y_c, cr, cb] = rgb_to_ycrcb(c[0], c[1], c[2]);
+                pds.extend([(i as u8) + 1, y_c, cr, cb, c[3]]);
+            }
+            let mut index = PaletteIndex::new(&palette);
+            let win = ticks(split.iter().map(|r| r.2 as u64 * r.3 as u64).sum(), 32_000_000);
+            let mut version: [Option<u8>; 2] = [None, None];
+            for (k, (iv, objs)) in run.iter().zip(&bitmaps).enumerate() {
+                let start = iv.start;
+                let area: u64 = objs.iter().flatten().map(|o| o.width() as u64 * o.height() as u64).sum();
+                let lead = if k == 0 { plane + win } else { win };
+                let dts = start.saturating_sub(lead + 1).max(prev_end_pts + 1).min(start - 1);
+                let wds_pts = start.saturating_sub(win).max(dts);
+                let end_pts = (dts + ticks(area, 16_000_000)).min(start - 1).max(dts);
+                let shown: Vec<(u8, u16, u16)> = (0..2).filter(|&s| !groups[k][s].is_empty()).map(|s| (s as u8, split[s].0 as u16, split[s].1 as u16)).collect();
+                out.extend(segment(start, dts, 0x16, &pcs(if k == 0 { 0x80 } else { 0 }, &shown)));
+                out.extend(segment(wds_pts, dts, 0x17, &wds(&split)));
+                if k == 0 {
+                    out.extend(segment(dts, 0, 0x14, &pds));
                 }
+                for (s, img) in objs.iter().enumerate() {
+                    let Some(img) = img else { continue };
+                    let px: Vec<u8> = img.pixels().map(|p| index.of(p.0)).collect();
+                    let rle = rle_encode(&px, img.width() as usize, img.height() as usize);
+                    let v = version[s].map_or(0, |v| v.wrapping_add(1));
+                    version[s] = Some(v);
+                    for mut seg in ods_segments(end_pts, dts, &IgObject { id: s as u16, width: img.width() as u16, height: img.height() as u16, rle }) {
+                        seg[15] = v; // object_version_number, after the 13-byte header and the id
+                        out.extend(seg);
+                    }
+                }
+                out.extend(segment(end_pts, 0, 0x80, &[]));
+                prev_end_pts = end_pts;
+            }
+            windows = split.to_vec();
+        } else {
+            for iv in run {
+                let (img, x, y): (Cow<'_, image::RgbaImage>, u32, u32) = if iv.active.len() == 1 {
+                    let p = iv.active[0];
+                    (Cow::Borrowed(&p.image), p.x, p.y)
+                } else {
+                    let Some((img, x, y)) = composite_pictures(&iv.active, canvas_size) else {
+                        continue;
+                    };
+                    (Cow::Owned(img), x, y)
+                };
+                let start = iv.start;
+                let (iw, ih) = (img.width() as usize, img.height() as usize);
+                if iw == 0 || ih == 0 {
+                    continue;
+                }
+
+                // Collect distinct non-transparent colors (up to 254)
+                let mut palette_colors: Vec<[u8; 4]> = Vec::new();
+                for p in img.pixels() {
+                    if p.0[3] > 0 && !palette_colors.contains(&p.0) {
+                        palette_colors.push(p.0);
+                        if palette_colors.len() >= 254 {
+                            break;
+                        }
+                    }
+                }
+                // Sort colors by brightness descending so white/bright fill is early
+                palette_colors.sort_by_key(|c| std::cmp::Reverse(299 * c[0] as u32 + 587 * c[1] as u32 + 114 * c[2] as u32));
+
+                let px: Vec<u8> = img
+                    .pixels()
+                    .map(|p| {
+                        if p.0[3] == 0 {
+                            0
+                        } else if let Some(pos) = palette_colors.iter().position(|&c| c == p.0) {
+                            (pos as u8) + 1
+                        } else {
+                            1
+                        }
+                    })
+                    .collect();
+                let rle = rle_encode(&px, iw, ih);
+                let area = (iw * ih) as u64;
+                let (win, obj) = (ticks(area, 32_000_000), ticks(area, 16_000_000));
+                let dts = start.saturating_sub(plane + win + 1).max(prev_end_pts + 1).min(start - 1);
+                let wds_pts = start.saturating_sub(win).max(dts);
+                let end_pts = (dts + obj).min(start - 1);
+
+                let mut pds = vec![0, 0];
+                // Index 0: transparent
+                pds.extend([0, 16, 128, 128, 0]);
+                for (i, c) in palette_colors.iter().enumerate() {
+                    let [y_c, cr, cb] = rgb_to_ycrcb(c[0], c[1], c[2]);
+                    pds.extend([(i as u8) + 1, y_c, cr, cb, c[3]]);
+                }
+                // Busy cues (outlines, anti-aliasing, typesetting) easily exceed one 64 KiB segment.
+                let ods = ods_segments(end_pts, dts, &IgObject { id: 0, width: iw as u16, height: ih as u16, rle });
+
+                let window = (x, y, iw as u32, ih as u32);
+                out.extend(segment(start, dts, 0x16, &pcs(0x80, &[(0, x as u16, y as u16)])));
+                out.extend(segment(wds_pts, dts, 0x17, &wds(&[window])));
+                out.extend(segment(dts, 0, 0x14, &pds));
+                out.extend(ods.concat());
+                out.extend(segment(end_pts, 0, 0x80, &[]));
+                prev_end_pts = end_pts;
+                windows = vec![window];
             }
         }
-        // Sort colors by brightness descending so white/bright fill is early
-        palette_colors.sort_by_key(|c| std::cmp::Reverse(299 * c[0] as u32 + 587 * c[1] as u32 + 114 * c[2] as u32));
 
-        let px: Vec<u8> = img
-            .pixels()
-            .map(|p| {
-                if p.0[3] == 0 {
-                    0
-                } else if let Some(pos) = palette_colors.iter().position(|&c| c == p.0) {
-                    (pos as u8) + 1
-                } else {
-                    1
-                }
-            })
-            .collect();
-        let rle = rle_encode(&px, iw, ih);
-        let area = (iw * ih) as u64;
-        let (win, obj) = (ticks(area, 32_000_000), ticks(area, 16_000_000));
-        let dts = start.saturating_sub(plane + win + 1).max(prev_end_pts + 1).min(start - 1);
-        let wds_pts = start.saturating_sub(win).max(dts);
-        let end_pts = (dts + obj).min(start - 1);
-
-        let mut pds = vec![0, 0];
-        // Index 0: transparent
-        pds.extend([0, 16, 128, 128, 0]);
-        for (i, c) in palette_colors.iter().enumerate() {
-            let [y_c, cr, cb] = rgb_to_ycrcb(c[0], c[1], c[2]);
-            pds.extend([(i as u8) + 1, y_c, cr, cb, c[3]]);
+        // Clear set after the run (a gap or the end follows).
+        if windows.is_empty() {
+            continue;
         }
-        // Busy cues (outlines, anti-aliasing, typesetting) easily exceed one 64 KiB segment.
-        let ods = ods_segments(end_pts, dts, &IgObject { id: 0, width: iw as u16, height: ih as u16, rle });
-
-        out.extend(segment(start, dts, 0x16, &pcs(0x80, &[(x as u16, y as u16)])));
-        out.extend(segment(wds_pts, dts, 0x17, &wds(x as u16, y as u16, iw as u16, ih as u16)));
-        out.extend(segment(dts, 0, 0x14, &pds));
-        out.extend(ods.concat());
-        out.extend(segment(end_pts, 0, 0x80, &[]));
-        prev_end_pts = end_pts;
-
-        // Clear set: only needed if there is a gap before the next interval (or at the end).
-        let next_starts_at_end = intervals.get(idx + 1).is_some_and(|next| next.start == end);
-        if !next_starts_at_end {
-            let clear_end_pts = end.saturating_sub(90).max(prev_end_pts + 1).min(end);
-            let clear_dts = end.saturating_sub(win + 90).max(prev_end_pts + 1).min(clear_end_pts);
-            let clear_wds_pts = end.saturating_sub(win).max(clear_dts);
-            out.extend(segment(end, clear_dts, 0x16, &pcs(0, &[])));
-            out.extend(segment(clear_wds_pts, clear_dts, 0x17, &wds(x as u16, y as u16, iw as u16, ih as u16)));
-            out.extend(segment(clear_end_pts, 0, 0x80, &[]));
-            prev_end_pts = clear_end_pts;
-        }
+        let end = run[run.len() - 1].end;
+        let win = ticks(windows.iter().map(|r| r.2 as u64 * r.3 as u64).sum(), 32_000_000);
+        let clear_end_pts = end.saturating_sub(90).max(prev_end_pts + 1).min(end);
+        let clear_dts = end.saturating_sub(win + 90).max(prev_end_pts + 1).min(clear_end_pts);
+        let clear_wds_pts = end.saturating_sub(win).max(clear_dts);
+        out.extend(segment(end, clear_dts, 0x16, &pcs(0, &[])));
+        out.extend(segment(clear_wds_pts, clear_dts, 0x17, &wds(&windows)));
+        out.extend(segment(clear_end_pts, 0, 0x80, &[]));
+        prev_end_pts = clear_end_pts;
     }
     out
+}
+
+/// Window / object rectangle: x, y, width, height.
+type Rect = (u32, u32, u32, u32);
+
+/// 0 for a picture in the upper half of a `canvas_h` frame, 1 for the lower half.
+fn group(p: &Picture, canvas_h: u32) -> usize {
+    usize::from(p.y + p.image.height() / 2 >= canvas_h / 2)
+}
+
+/// Top and bottom windows for `run` when it shows lines in both halves at once and their areas
+/// (over the whole run) do not overlap; `None` keeps the single-window encoding.
+fn split_windows(run: &[Interval<'_>], (cw, ch): (u32, u32)) -> Option<[Rect; 2]> {
+    let mut boxes: [Option<(u32, u32, u32, u32)>; 2] = [None, None]; // x0, y0, x1, y1
+    let mut both = false;
+    for iv in run {
+        let mut seen = [false; 2];
+        for p in &iv.active {
+            let g = group(p, ch);
+            seen[g] = true;
+            let r = (p.x, p.y, (p.x + p.image.width()).min(cw), (p.y + p.image.height()).min(ch));
+            boxes[g] = Some(boxes[g].map_or(r, |b| (b.0.min(r.0), b.1.min(r.1), b.2.max(r.2), b.3.max(r.3))));
+        }
+        both |= seen[0] && seen[1];
+    }
+    let (t, b) = (boxes[0]?, boxes[1]?);
+    let rect = |r: (u32, u32, u32, u32)| (r.0, r.1, r.2 - r.0, r.3 - r.1);
+    (both && t.3 <= b.1 && t.2 > t.0 && b.2 > b.0).then(|| [rect(t), rect(b)])
+}
+
+/// Up to 254 colours of `images` (the most frequent first chosen), brightest first.
+fn shared_palette<'a>(images: impl Iterator<Item = &'a image::RgbaImage>) -> Vec<[u8; 4]> {
+    let mut count: std::collections::HashMap<[u8; 4], u64> = Default::default();
+    for img in images {
+        for p in img.pixels().filter(|p| p.0[3] > 0) {
+            *count.entry(p.0).or_default() += 1;
+        }
+    }
+    let mut colors: Vec<([u8; 4], u64)> = count.into_iter().collect();
+    colors.sort_by_key(|&(c, n)| (std::cmp::Reverse(n), c));
+    let mut palette: Vec<[u8; 4]> = colors.into_iter().take(254).map(|(c, _)| c).collect();
+    palette.sort_by_key(|c| (std::cmp::Reverse(299 * c[0] as u32 + 587 * c[1] as u32 + 114 * c[2] as u32), *c));
+    palette
+}
+
+/// Palette index of a colour: 0 for transparent, else the entry (1-based) of the colour or the
+/// nearest one when the palette had no room for it.
+struct PaletteIndex<'a> {
+    palette: &'a [[u8; 4]],
+    cache: std::collections::HashMap<[u8; 4], u8>,
+}
+
+impl<'a> PaletteIndex<'a> {
+    fn new(palette: &'a [[u8; 4]]) -> Self {
+        let cache = palette.iter().enumerate().map(|(i, &c)| (c, i as u8 + 1)).collect();
+        Self { palette, cache }
+    }
+
+    fn of(&mut self, c: [u8; 4]) -> u8 {
+        if c[3] == 0 || self.palette.is_empty() {
+            return 0;
+        }
+        let palette = self.palette;
+        *self.cache.entry(c).or_insert_with(|| {
+            let d = |p: &[u8; 4]| (0..4).map(|i| (p[i] as i32 - c[i] as i32).pow(2)).sum::<i32>();
+            palette.iter().enumerate().min_by_key(|(_, p)| d(p)).map_or(0, |(i, _)| i as u8 + 1)
+        })
+    }
 }
 
 /// `.sup` of `cues` on `canvas` for a video of `fps`; cue times snap to video frames.
@@ -253,11 +417,10 @@ fn stack_overlapping(pictures: &mut [Picture], canvas_h: u32) {
         let up = pictures[i].y + h / 2 > canvas_h / 2;
         loop {
             let p = &pictures[i];
-            let hit = order[..n].iter().map(|&j| &pictures[j]).find(|q| {
-                q.start < p.end && p.start < q.end
-                    && q.x < p.x + w && p.x < q.x + q.image.width()
-                    && q.y < p.y + h && p.y < q.y + q.image.height()
-            });
+            let hit = order[..n]
+                .iter()
+                .map(|&j| &pictures[j])
+                .find(|q| q.start < p.end && p.start < q.end && q.x < p.x + w && p.x < q.x + q.image.width() && q.y < p.y + h && p.y < q.y + q.image.height());
             let Some(q) = hit else { break };
             let to = if up { q.y.checked_sub(h) } else { Some(q.y + q.image.height()).filter(|y| y + h <= canvas_h) };
             match to {
@@ -400,6 +563,40 @@ mod tests {
         // Three at once climb one above the other.
         let p = place(&[cue(1.0, 4.0, &["A"]), cue(1.5, 4.0, &["B"]), cue(2.0, 4.0, &["C"])]);
         assert!(p[2].y + p[2].image.height() <= p[1].y && p[1].y + p[1].image.height() <= p[0].y);
+    }
+
+    #[test]
+    fn rapid_top_cues_leave_the_bottom_line_untouched() {
+        let canvas = Canvas::hd(1920, 1080);
+        let mut cues = vec![cue(1.0, 4.0, &["Bottom dialogue"])];
+        cues.extend((0..10).map(|i| {
+            let s = 1.5 + i as f64 * 0.15;
+            cue(s, s + 0.15, &[&format!("{{\\an8}}Rapid {}/10", i + 1)])
+        }));
+        let sup = build_sup(&cues, &canvas, (24000, 1001));
+        crate::bd_mux::validate_sup(&sup).unwrap();
+        let segs = parse(&sup);
+        // One epoch start; the bottom object (id 1) is decoded once, the top one (id 0) per cue.
+        let epochs = segs.iter().filter(|s| s.0 == 0x16 && s.3[7] == 0x80).count();
+        let ods = |id: u8| segs.iter().filter(|s| s.0 == 0x15 && s.3[1] == id && s.3[3] & 0x80 != 0).count();
+        assert_eq!((epochs, ods(1), ods(0)), (1, 1, 10));
+        // Two windows in every set of the epoch; versions of the top object count up.
+        assert!(segs.iter().filter(|s| s.0 == 0x17).all(|s| s.3[0] == 2));
+        let versions: Vec<u8> = segs.iter().filter(|s| s.0 == 0x15 && s.3[1] == 0 && s.3[3] & 0x80 != 0).map(|s| s.3[2]).collect();
+        assert_eq!(versions, (0..10).collect::<Vec<u8>>());
+        let mut last = 0;
+        for s in &segs {
+            let eff = if s.2 == 0 { s.1 } else { s.2 };
+            assert!(eff >= last, "decode times must not go back");
+            last = eff;
+        }
+        // Every picture while the rapid cues run still holds the bottom line.
+        let decoded = crate::subpic::decode_pgs(&sup).unwrap();
+        let during: Vec<_> = decoded.pictures.iter().filter(|p| p.start > 1.45 && p.end < 3.1).collect();
+        assert_eq!(during.len(), 10);
+        for p in during {
+            assert!(p.y < 300 && p.y + p.image.height() > 800, "top and bottom in one picture: y={} h={}", p.y, p.image.height());
+        }
     }
 
     #[test]
