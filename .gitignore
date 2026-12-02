@@ -28,6 +28,7 @@ AUDIO_TS/
 BDMV/
 CERTIFICATE/
 bd_stress_test/
+bd_rim_test/
 output_menu/
 
 # Temporary patch scripts and scratch files
