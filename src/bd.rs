@@ -223,16 +223,14 @@ impl BdTitle {
     }
 
     /// The stream playing the role of disc subtitle track `k` (same kind as the track).
-    fn sub_for(&self, layout: &Layout, k: usize) -> Option<TitleSub<'_>> {
+    /// Subtitle of disc track `k`. Any kind fills any slot: text is rendered to PGS, so the slot's
+    /// kind (from the first title that has it) does not constrain later titles.
+    fn sub_for(&self, k: usize) -> Option<TitleSub<'_>> {
         let m = *self.sub_order.get(k)?;
         if m < self.subs.len() {
-            let s = &self.info.subtitles[self.subs[m]];
-            (sub_track(s).kind == layout.subs[k].kind).then_some(TitleSub::Embedded(s))
+            Some(TitleSub::Embedded(&self.info.subtitles[self.subs[m]]))
         } else {
-            self.external_subtitles
-                .get(m - self.subs.len())
-                .filter(|(_, kind)| *kind == layout.subs[k].kind)
-                .map(|(ext, kind)| TitleSub::External(ext, *kind))
+            self.external_subtitles.get(m - self.subs.len()).map(|(ext, kind)| TitleSub::External(ext, *kind))
         }
     }
 
@@ -322,7 +320,7 @@ async fn prepare_bd_subtitles(tools: &Toolchain, t: &BdTitle, layout: &Layout, w
     let mut ext_text: Vec<(usize, &ExternalSubtitle)> = Vec::new();
 
     for k in 0..layout.subs.len() {
-        match t.sub_for(layout, k) {
+        match t.sub_for(k) {
             Some(TitleSub::Embedded(s)) => extract.push((k, s)),
             Some(TitleSub::External(ext, SubKind::Text)) => ext_text.push((k, ext)),
             Some(TitleSub::External(ext, SubKind::Pgs)) => {
@@ -428,7 +426,7 @@ async fn prepare_bd_subtitles(tools: &Toolchain, t: &BdTitle, layout: &Layout, w
     // deep inside the muxer.
     for k in 0..layout.subs.len() {
         let sup = work.join(encoder::subtitle_file(&t.stem, k, SUB_EXT));
-        let (codec, source) = match t.sub_for(layout, k) {
+        let (codec, source) = match t.sub_for(k) {
             Some(TitleSub::Embedded(s)) => (s.codec.as_str(), t.info.path.as_path()),
             Some(TitleSub::External(ext, _)) => (ext.path.extension().and_then(|e| e.to_str()).unwrap_or("external"), ext.path.as_path()),
             None => ("placeholder", sup.as_path()),
@@ -531,7 +529,7 @@ async fn encode_bd_title(
     let audio = (0..layout.audio_langs.len()).map(|k| if k < t.audio.len() { labels.next().unwrap_or_default() } else { "Silence (placeholder)".to_string() }).collect();
     let sub_labels = t.subtitle_labels();
     let subtitles = (0..layout.subs.len())
-        .map(|k| match t.sub_for(layout, k) {
+        .map(|k| match t.sub_for(k) {
             Some(_) => sub_labels[k].clone(),
             None => "empty (placeholder)".to_string(),
         })
@@ -855,7 +853,7 @@ pub async fn build_bd(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send)) 
             let sel = select_opts.selections.get(i).cloned().unwrap_or_default();
             let (audio, ..) = select_streams(info, &sel, &select_opts, "");
             if probe::video_rate_needs_all_audio(info) { (0..info.audio.len()).collect() } else { audio }
-        })
+        }, true)
         .await
             .map_err(|e| BuildError::Internal(format!("probe task failed: {e}")))
     })
@@ -973,14 +971,6 @@ pub async fn build_bd(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send)) 
         &titles.iter().map(|t| t.audio.iter().map(|&a| t.info.audio[a].language.clone()).collect()).collect::<Vec<_>>(),
         &titles.iter().map(|t| t.sub_tracks()).collect::<Vec<_>>(),
     );
-    for t in &titles {
-        let sources = t.subtitle_sources();
-        for (k, &idx) in sources.iter().enumerate().take(layout.subs.len()) {
-            if t.sub_for(&layout, k).is_none() {
-                warn(log, tf!(opts.ui_lang, "bd_sub_kind_mismatch", label = t.label, index = idx, track = k + 1));
-            }
-        }
-    }
     let tv = opts.tv_standard;
     let resolution = opts.resolution;
     let limits = opts.disc.limits();
@@ -1302,12 +1292,18 @@ pub async fn build_bd(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send)) 
                 subs: (0..layout.subs.len()).map(|k| encoder::subtitle_file(&t.stem, k, SUB_EXT)).collect(),
                 rate: t.rate,
                 audio_kinds: t.audio_outs(&layout).iter().map(|o| o.kind()).collect(),
+                audio_langs: t.audio_streams(&layout).into_iter().map(|a| a.and_then(|a| a.language.clone())).collect(),
+                sub_langs: (0..layout.subs.len())
+                    .map(|k| match t.sub_for(k) {
+                        Some(TitleSub::Embedded(s)) => s.language.clone(),
+                        Some(TitleSub::External(ext, _)) => ext.language.clone(),
+                        None => None,
+                    })
+                    .collect(),
                 resolution: t.resolution,
                 copy_vbv: t.copy_kbps.map(|_| copy_vbv),
             })
             .collect(),
-        audio_langs: layout.audio_langs.clone(),
-        sub_tracks: layout.subs.clone(),
     };
     let menu_count = menus.as_ref().map_or(0, |m| m.count);
     log(Event::Phase(BuildPhase::Authoring));
@@ -1562,6 +1558,16 @@ mod tests {
         rt.block_on(prepare_bd_subtitles(&tools, &title, &layout, &dir)).unwrap();
         assert_eq!(std::fs::read(&out_srt_sup).unwrap(), sup_bytes);
         assert_eq!(&std::fs::read(&out_pgs_sup).unwrap()[..2], b"PG");
+
+        // Slots laid out by another title (text, then bitmap) still take this title's bitmap,
+        // then text track: kinds do not have to match (both end up as PGS).
+        let other = harmonise(&[vec![], vec![]], &[vec![BdSubTrack { kind: SubKind::Text, lang: None }, BdSubTrack { kind: SubKind::Pgs, lang: None }], vec![]]);
+        let rendered = std::fs::read(&out_pgs_sup).unwrap();
+        std::fs::remove_file(&out_srt_sup).unwrap();
+        std::fs::remove_file(&out_pgs_sup).unwrap();
+        rt.block_on(prepare_bd_subtitles(&tools, &title, &other, &dir)).unwrap();
+        assert_eq!(std::fs::read(&out_srt_sup).unwrap(), sup_bytes);
+        assert_eq!(std::fs::read(&out_pgs_sup).unwrap(), rendered, "text cues, not an empty placeholder");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

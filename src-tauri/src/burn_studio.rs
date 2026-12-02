@@ -403,6 +403,15 @@ pub async fn studio_erase(
 }
 
 #[tauri::command]
+pub async fn studio_format(app: AppHandle, state: State<'_, StudioState>, app_state: State<'_, AppState>, drive_id: String) -> Result<(), String> {
+    let drive = blocking(move || drive_by_id(&drive_id)).await?;
+    run(app, &state, &app_state, move |ctx| {
+        studio::format_bd_re(ctx, &drive)?;
+        Ok(studio::Outcome { ok: true, message: "BD-RE formatted.".into(), ..Default::default() })
+    })
+}
+
+#[tauri::command]
 pub async fn studio_read(app: AppHandle, state: State<'_, StudioState>, app_state: State<'_, AppState>, drive_id: String, output: String) -> Result<(), String> {
     let drive = blocking(move || drive_by_id(&drive_id)).await?;
     run(app, &state, &app_state, move |ctx| studio::read(ctx, &drive, Path::new(&output)))

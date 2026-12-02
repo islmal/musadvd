@@ -20,6 +20,8 @@ pub enum Codec {
     Dts,
     DtsHdHr,
     DtsHdMa,
+    /// Dolby TrueHD with its mandatory AC-3 core in the same PID.
+    TrueHd,
     Lpcm,
     Pgs,
     Ig,
@@ -34,6 +36,7 @@ impl Codec {
             Codec::Dts => 0x82,
             Codec::DtsHdHr => 0x85,
             Codec::DtsHdMa => 0x86,
+            Codec::TrueHd => 0x83,
             Codec::Lpcm => 0x80,
             Codec::Pgs => 0x90,
             Codec::Ig => 0x91,
@@ -41,7 +44,7 @@ impl Codec {
     }
 
     fn is_audio(self) -> bool {
-        matches!(self, Codec::Ac3 | Codec::Dts | Codec::DtsHdHr | Codec::DtsHdMa | Codec::Lpcm)
+        matches!(self, Codec::Ac3 | Codec::Dts | Codec::DtsHdHr | Codec::DtsHdMa | Codec::TrueHd | Codec::Lpcm)
     }
 }
 

@@ -126,6 +126,9 @@ pub struct AudioStream {
     pub profile: Option<String>,
     /// Bit depth of the samples (`bits_per_raw_sample`, else `bits_per_sample`); `None` when unknown.
     pub bits_per_raw_sample: Option<u32>,
+    /// Seconds the track starts after the video; 0 unless measured ([`audio_delays`]), since the
+    /// stream `start_time` of Matroska reads 0 when the first packet is past the probe window.
+    pub delay_secs: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -397,6 +400,7 @@ pub fn parse_ffprobe_json(path: &Path, json: &str) -> Result<MediaInfo, ProbeErr
                     _ => None,
                 }),
                 profile: s.profile.filter(|p| !p.is_empty()),
+                delay_secs: 0.0,
             }),
             Some("subtitle") => info.subtitles.push(SubtitleStream {
                 index: s.index,
@@ -527,8 +531,8 @@ pub async fn probe(ffprobe: &Path, path: &Path) -> Result<MediaInfo, ProbeError>
     Ok(info)
 }
 
-/// Probes all inputs concurrently (at most `limit` at once) and runs [`measure_dtshd_ma`] inside
-/// each task, so the full-file DTS-HD MA measurements overlap too. `measure(i, info)` returns the
+/// Probes all inputs concurrently (at most `limit` at once) and runs [`measure_dtshd_ma`] (and,
+/// with `delays`, [`audio_delays`]) inside each task, so the extra demuxes overlap too. `measure(i, info)` returns the
 /// indices into `info.audio` of input `i` to measure (empty: none). Results are in input order so
 /// the caller reports the first failing input; dropping the returned future aborts the probes.
 pub async fn probe_all_with(
@@ -536,6 +540,7 @@ pub async fn probe_all_with(
     inputs: &[PathBuf],
     limit: usize,
     measure: impl Fn(usize, &MediaInfo) -> Vec<usize> + Send + Sync + 'static,
+    delays: bool,
 ) -> Result<Vec<Result<MediaInfo, ProbeError>>, tokio::task::JoinError> {
     let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(limit.max(1)));
     let measure = std::sync::Arc::new(measure);
@@ -549,6 +554,9 @@ pub async fn probe_all_with(
                 let only = measure(i, info);
                 if !only.is_empty() {
                     measure_dtshd_ma(&ffprobe, info, Some(&only)).await;
+                }
+                if delays {
+                    audio_delays(&ffprobe, info).await;
                 }
             }
             (i, r)
@@ -583,13 +591,47 @@ pub async fn measure_dtshd_ma(ffprobe: &Path, info: &mut MediaInfo, only: Option
     let duration = info.duration_secs;
     let path = info.path.clone();
     for (i, a) in info.audio.iter_mut().enumerate() {
-        let is_ma = a.codec == "dts" && a.profile.as_deref().is_some_and(|p| p.contains("MA"));
+        // TrueHD: ffprobe reports no rate at all.
+        let is_ma = a.codec == "truehd" || a.codec == "dts" && a.profile.as_deref().is_some_and(|p| p.contains("MA"));
         if is_ma && only.is_none_or(|o| o.contains(&i)) {
             if let Some(bps) = measure_audio_bps(ffprobe, &path, a.index, duration).await {
                 a.bit_rate = Some(bps);
             }
         }
     }
+}
+
+/// Sets `delay_secs` of every audio track of `info` from the first packet of each stream (the
+/// stream `start_time` is unreliable, see [`AudioStream::delay_secs`]). One ffprobe per stream that
+/// demuxes only up to that packet; delays stay 0 when a lookup fails.
+pub async fn audio_delays(ffprobe: &Path, info: &mut MediaInfo) {
+    let Some(video) = info.video.as_ref().map(|v| v.index) else { return };
+    if info.audio.is_empty() {
+        return;
+    }
+    let Some(video_start) = first_pts(ffprobe, &info.path, video).await else { return };
+    let path = info.path.clone();
+    for a in &mut info.audio {
+        if let Some(t) = first_pts(ffprobe, &path, a.index).await {
+            a.delay_secs = (t - video_start).max(0.0);
+        }
+    }
+}
+
+/// Timestamp of the first packet of stream `index`.
+async fn first_pts(ffprobe: &Path, path: &Path, index: u32) -> Option<f64> {
+    let out = crate::tools::tool_command(ffprobe, crate::tools::ProcessPriority::Normal)
+        .args(["-v", "quiet", "-select_streams", &index.to_string(), "-show_entries", "packet=pts_time", "-read_intervals", "%+#1", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .await
+        .ok()?;
+    out.status.success().then(|| parse_first_pts(&String::from_utf8_lossy(&out.stdout))).flatten()
+}
+
+/// First number of `pts_time` CSV output (`N/A` and blank lines skipped).
+fn parse_first_pts(csv: &str) -> Option<f64> {
+    csv.lines().find_map(|l| l.trim().trim_end_matches(',').parse::<f64>().ok().filter(|t| t.is_finite()))
 }
 
 /// Whether `source_video_kbps` falls back to the file size minus every audio track's rate (the
@@ -1091,6 +1133,14 @@ mod tests {
 
     fn sample() -> MediaInfo {
         parse_ffprobe_json(Path::new("x.mkv"), SAMPLE).unwrap()
+    }
+
+    #[test]
+    fn first_pts_parsing() {
+        assert_eq!(parse_first_pts("11.995000,\n"), Some(11.995));
+        assert_eq!(parse_first_pts("-0.005000\n"), Some(-0.005));
+        assert_eq!(parse_first_pts("N/A\n\n0.5\n"), Some(0.5));
+        assert_eq!(parse_first_pts(""), None);
     }
 
     #[test]

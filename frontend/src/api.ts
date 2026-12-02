@@ -56,7 +56,7 @@ export interface AudioChoice {
   label: string;
   layout: string;
   copy: boolean;
-  codec: "ac3" | "dts" | "lpcm";
+  codec: "ac3" | "dts" | "truehd" | "lpcm";
 }
 export interface AudioModes {
   auto: AudioChoice;

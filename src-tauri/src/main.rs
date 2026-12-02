@@ -215,6 +215,7 @@ fn audio_choice(out: AudioOut, base: &str, mode: TrackLabelMode) -> AudioChoice 
             musadvd::encoder::AudioKind::Dts
             | musadvd::encoder::AudioKind::DtsHdHr
             | musadvd::encoder::AudioKind::DtsHdMa => "dts",
+            musadvd::encoder::AudioKind::TrueHd => "truehd",
             musadvd::encoder::AudioKind::Lpcm => "lpcm",
         }
         .into(),
@@ -1663,6 +1664,7 @@ fn main() -> std::process::ExitCode {
             burn_studio::studio_write_files,
             burn_studio::studio_discovery,
             burn_studio::studio_erase,
+            burn_studio::studio_format,
             burn_studio::studio_read,
             burn_studio::studio_build,
             burn_studio::studio_verify,
@@ -1901,7 +1903,7 @@ mod tests {
             bit_rate: Some(640_000),
             sample_rate: Some(48_000),
             profile: None,
-            bits_per_raw_sample: None,
+            delay_secs: 0.0, bits_per_raw_sample: None,
         };
         let p = audio_plans(&ac3, "Spanisch - Latino", TrackLabelMode::SmartMetadata, 0);
         // The label carries the plan's own layout: the DVD plan is 5.1 AC-3 too, LPCM on AVCHD is stereo.

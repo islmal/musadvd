@@ -45,6 +45,11 @@ pub struct BdTitleFiles {
     pub rate: BdRate,
     /// Codec of every disc audio track in this title's mkv.
     pub audio_kinds: Vec<AudioKind>,
+    /// Language of every disc audio / subtitle track of this title (ISO 639-2; `None` = `und`,
+    /// also for filler tracks, so a player's language preference never picks one). Per title:
+    /// the slots line up across titles, their languages need not.
+    pub audio_langs: Vec<Option<String>>,
+    pub sub_langs: Vec<Option<String>>,
     /// Frame size of this title (titles may differ from each other and from the menus).
     pub resolution: Resolution,
     /// Stream-copied video: the disc's video buffer (bit/s, bits) the muxer's timing uses.
@@ -54,9 +59,6 @@ pub struct BdTitleFiles {
 #[derive(Debug, Clone, PartialEq)]
 pub struct BdProject {
     pub titles: Vec<BdTitleFiles>,
-    /// Language of every audio track (same layout in every title).
-    pub audio_langs: Vec<Option<String>>,
-    pub sub_tracks: Vec<BdSubTrack>,
 }
 
 /// BD playlists hold at most 999 chapter marks.
@@ -97,7 +99,7 @@ impl BdProject {
         MuxJob {
             mkv: work.join(&t.mkv),
             video: VideoSpec { fps: t.rate.fps, width, interlaced: t.rate.fake_interlaced, copy_vbv: t.copy_vbv },
-            audio: self
+            audio: t
                 .audio_langs
                 .iter()
                 .enumerate()
@@ -107,12 +109,13 @@ impl BdProject {
                         AudioKind::Dts => Codec::Dts,
                         AudioKind::DtsHdHr => Codec::DtsHdHr,
                         AudioKind::DtsHdMa => Codec::DtsHdMa,
+                        AudioKind::TrueHd => Codec::TrueHd,
                         AudioKind::Lpcm => Codec::Lpcm,
                     };
                     (codec, lang_bytes(lang.as_deref()))
                 })
                 .collect(),
-            subs: self.sub_tracks.iter().enumerate().map(|(k, s)| SubSpec { sup: work.join(&t.subs[k]), lang: lang_bytes(s.lang.as_deref()), ig: false }).collect(),
+            subs: t.subs.iter().zip(&t.sub_langs).map(|(sup, lang)| SubSpec { sup: work.join(sup), lang: lang_bytes(lang.as_deref()), ig: false }).collect(),
             chapters: t.chapters.iter().take(MAX_BD_CHAPTERS).map(|&c| chapter_secs(c)).collect(),
             number,
             still: false,
@@ -170,6 +173,8 @@ mod tests {
                     subs: vec!["title_01_s1.sup".into(), "title_01_s2.sup".into()],
                     rate,
                     audio_kinds: vec![AudioKind::Ac3, AudioKind::Dts],
+                    audio_langs: vec![Some("ger".into()), None],
+                    sub_langs: vec![Some("ger".into()), Some("eng".into())],
                     resolution: Resolution::Hd1080,
                     copy_vbv: None,
                 },
@@ -180,14 +185,11 @@ mod tests {
                     subs: vec!["title_02_s1.sup".into(), "title_02_s2.sup".into()],
                     rate: BdRate { fps: (25, 1), fake_interlaced: true },
                     audio_kinds: vec![AudioKind::Lpcm, AudioKind::Ac3],
+                    audio_langs: vec![Some("jpn".into()), None],
+                    sub_langs: vec![Some("jpn".into()), None],
                     resolution: Resolution::Hd1080,
                     copy_vbv: None,
                 },
-            ],
-            audio_langs: vec![Some("ger".into()), None],
-            sub_tracks: vec![
-                BdSubTrack { kind: SubKind::Text, lang: Some("ger".into()) },
-                BdSubTrack { kind: SubKind::Pgs, lang: Some("eng".into()) },
             ],
         }
     }
@@ -206,8 +208,9 @@ mod tests {
     fn every_title_has_its_own_rate_and_codecs() {
         let job = project().mux_job(1, 3, Path::new("w"), Path::new("b"));
         assert_eq!(job.number, 3);
-        assert_eq!(job.audio[0].0, Codec::Lpcm);
-        assert_eq!(job.audio[1].0, Codec::Ac3);
+        assert_eq!(job.audio, vec![(Codec::Lpcm, *b"jpn"), (Codec::Ac3, *b"und")]);
+        // Languages are the title's own, not the first title's.
+        assert_eq!(job.subs.iter().map(|s| s.lang).collect::<Vec<_>>(), vec![*b"jpn", *b"und"]);
         assert_eq!((job.video.fps, job.video.interlaced), ((25, 1), true));
         assert!(job.subs[0].sup.ends_with("title_02_s1.sup"));
     }

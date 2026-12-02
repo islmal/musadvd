@@ -13,6 +13,8 @@ export class GraphView {
   private tip = el("div", { class: "graph-tip", hidden: true });
   private samples: Sample[] = [];
   private sampleMs = 100;
+  /** Start of a live run; samples only arrive on engine progress, so their spacing is measured. */
+  private liveStart: number | null = null;
   private hover: number | null = null;
   private pending = false;
 
@@ -41,6 +43,7 @@ export class GraphView {
 
   clear() {
     this.samples = [];
+    this.liveStart = performance.now();
     this.info.textContent = t("studio.graph.nochKeineMessdaten");
     this.redraw();
   }
@@ -48,6 +51,8 @@ export class GraphView {
   /** Appends live samples. */
   push(batch: Sample[]) {
     this.samples.push(...batch);
+    if (this.liveStart !== null && this.samples.length > 1)
+      this.sampleMs = Math.max(1, Math.round((performance.now() - this.liveStart) / this.samples.length));
     this.info.textContent = t("studio.graph.messpunkteAlleMs", { length: this.samples.length, sampleMs: this.sampleMs });
     this.redraw();
   }
@@ -55,6 +60,7 @@ export class GraphView {
   /** Shows a loaded `.ibg`. */
   show(file: GraphFile, title: string) {
     this.samples = file.samples;
+    this.liveStart = null;
     this.sampleMs = file.sampleMs;
     const cfg = Object.fromEntries(file.config);
     const bits = [title, cfg.MEDIA_TYPE, cfg.MEDIA_ID, cfg.DEVICE_MAKEMODEL].filter(Boolean);

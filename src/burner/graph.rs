@@ -132,6 +132,15 @@ impl Sampler {
         (self.interval * 1000.0).round() as u32
     }
 
+    /// Mean spacing of the recorded samples (the `.ibg` `SAMPLE_RATE`): samples only come when
+    /// the backend reports progress, which IMAPI does about every 0.5 s whatever `interval` says.
+    pub fn mean_interval_ms(&self) -> u32 {
+        match self.samples.len() {
+            0 | 1 => self.interval_ms(),
+            n => (self.last_t * 1000.0 / n as f64).round().max(1.0) as u32,
+        }
+    }
+
     /// Seconds since the sampler was created.
     pub fn elapsed(&self) -> f64 {
         self.started.elapsed().as_secs_f64()
@@ -502,6 +511,17 @@ mod tests {
         assert_eq!(s.interval_ms(), 100);
         // A position that went backwards (restart) does not underflow.
         assert_eq!(s.record_at(0.5, 10, 0, 0, -1.0).unwrap().speed, 0.0);
+    }
+
+    #[test]
+    fn mean_interval_follows_real_spacing() {
+        let mut s = Sampler::new(100, 100.0, false);
+        assert_eq!(s.mean_interval_ms(), 100, "no samples: the configured rate");
+        // IMAPI-paced: a report every 0.5 s although 100 ms were asked for.
+        for i in 1..=4 {
+            s.record_at(i as f64 * 0.5, i * 1000, 100, 0, -1.0);
+        }
+        assert_eq!(s.mean_interval_ms(), 500);
     }
 
     #[test]

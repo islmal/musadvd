@@ -1665,7 +1665,7 @@ async fn build_dvd_inner(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send
             let sel = select_opts.selections.get(i).cloned().unwrap_or_default();
             let (audio, ..) = select_streams(info, &sel, &select_opts, "");
             if probe::video_rate_needs_all_audio(info) { (0..info.audio.len()).collect() } else { audio }
-        })
+        }, false)
         .await
             .map_err(|e| BuildError::Internal(format!("probe task failed: {e}")))
     })
@@ -3223,7 +3223,7 @@ mod tests {
             bit_rate: None,
             sample_rate: None,
             profile: None,
-            bits_per_raw_sample: None,
+            delay_secs: 0.0, bits_per_raw_sample: None,
         };
         let s = |index: u32, codec: &str, kind: SubtitleKind| SubtitleStream {
             index,
@@ -3286,7 +3286,7 @@ mod tests {
                 bit_rate: Some(192_000),
                 sample_rate: Some(48_000),
                 profile: None,
-                bits_per_raw_sample: None,
+                delay_secs: 0.0, bits_per_raw_sample: None,
             },
             AudioStream {
                 index: 2,
@@ -3299,7 +3299,7 @@ mod tests {
                 bit_rate: Some(768_000),
                 sample_rate: Some(48_000),
                 profile: None,
-                bits_per_raw_sample: None,
+                delay_secs: 0.0, bits_per_raw_sample: None,
             },
         ];
         let mut info2 = info(60.0, vec![]);
@@ -3315,7 +3315,7 @@ mod tests {
                 bit_rate: Some(192_000),
                 sample_rate: Some(48_000),
                 profile: None,
-                bits_per_raw_sample: None,
+                delay_secs: 0.0, bits_per_raw_sample: None,
             },
             AudioStream {
                 index: 2,
@@ -3328,7 +3328,7 @@ mod tests {
                 bit_rate: Some(128_000),
                 sample_rate: Some(48_000),
                 profile: None,
-                bits_per_raw_sample: None,
+                delay_secs: 0.0, bits_per_raw_sample: None,
             },
         ];
 
