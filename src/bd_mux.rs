@@ -1874,4 +1874,74 @@ mod tests {
         let pcrs: Vec<i64> = line.iter().filter_map(|l| l.3).collect();
         assert!(pcrs.windows(2).all(|w| w[1] > w[0] && w[1] - w[0] <= PCR_DELTA * 300));
     }
+
+    #[test]
+    fn title_clip_carries_the_popup_ig_stream() {
+        use crate::igs::{self, IgButton, IgMenu, IgObject};
+        let sps = interlaced_sps_nal();
+        // 4 s of 25i video, no audio, and a pop-up with two 300x60 buttons (3 states each).
+        let ts: Vec<u8> = (0..200).flat_map(|i| ts_of_aus(&[(i * 1800, field_au((i % 50 == 0).then_some(&sps), i % 50 == 0, 3000))])).collect();
+        let button = |id: u16, y: u16| IgButton { id, x: 100, y, up: 1, down: 2, left: id, right: id, normal: 3 * (id - 1), selected: 3 * id - 2, activated: 3 * id - 1, auto_action: false, commands: vec![crate::hdmv::link_mk(id as u32 - 1)] };
+        let objects = (0..6).map(|id| IgObject { id, width: 300, height: 60, rle: igs::rle_encode(&[1 + id as u8 % 3; 18_000], 300, 60) }).collect();
+        let ig = IgMenu { width: 1920, height: 1080, frame_rate_code: 6, ui_model: 1, default_selected: Some(1), palette: vec![[16, 128, 128, 0]; 256], buttons: vec![button(1, 800), button(2, 870)], objects, pts: 0 };
+        let dir = std::env::temp_dir().join(format!("bdmux-popup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sup = dir.join("popup.sup");
+        std::fs::write(&sup, igs::build_timed_sup(&ig, &[1, 2 * 90_000])).unwrap();
+        let job = MuxJob {
+            mkv: PathBuf::new(),
+            video: VideoSpec { fps: (25, 1), width: 1920, interlaced: true, copy_vbv: None },
+            audio: Vec::new(),
+            subs: vec![SubSpec { sup, lang: *b"und", ig: true }],
+            chapters: vec![0.0, 1.0],
+            number: 3,
+            still: false,
+            bdmv: dir.join("BDMV"),
+            duration_secs: 4.0,
+        };
+        let summary = job.mux(ts.as_slice()).unwrap();
+        assert_eq!(summary.tstd, TStdStats::default());
+        let m2ts = std::fs::read(dir.join("BDMV/STREAM/00003.m2ts")).unwrap();
+        let clpi = std::fs::read(dir.join("BDMV/CLIPINF/00003.clpi")).unwrap();
+        let mpls = std::fs::read(dir.join("BDMV/PLAYLIST/00003.mpls")).unwrap();
+        let ig_pid = bd_clip::IG_PID.to_be_bytes();
+
+        // PMT: stream_type 0x91 on PID 0x1400; CLPI: the PID with IG coding info; STN: one video,
+        // no audio / PG, one IG entry, and its stream entry.
+        let pmt = m2ts.chunks(192).find(|p| (p[5] as u16 & 0x1F) << 8 | p[6] as u16 == bd_clip::PMT_PID).unwrap();
+        assert!(pmt.windows(3).any(|w| w == [0x91, 0xE0 | ig_pid[0], ig_pid[1]]));
+        assert!(clpi.windows(4).any(|w| w == [ig_pid[0], ig_pid[1], 0x15, 0x91]));
+        assert!(mpls.windows(8).any(|w| w == [1, 0, 0, 1, 0, 0, 0, 0]));
+        assert!(mpls.windows(4).any(|w| w == [9, 1, ig_pid[0], ig_pid[1]]));
+
+        // IG PES stamps: (PTS, DTS) of every segment in file order.
+        let stamp = |b: &[u8]| ((b[0] as i64 >> 1 & 7) << 30) | (b[1] as i64) << 22 | (b[2] as i64 >> 1) << 15 | (b[3] as i64) << 7 | b[4] as i64 >> 1;
+        let pes: Vec<(i64, i64, u8)> = m2ts
+            .chunks(192)
+            .map(|p| &p[4..])
+            .filter(|t| t[1] & 0x40 != 0 && (t[1] as u16 & 0x1F) << 8 | t[2] as u16 == bd_clip::IG_PID)
+            .map(|t| {
+                let pes = &t[if t[3] & 0x20 != 0 { 5 + t[4] as usize } else { 4 }..];
+                let pts = stamp(&pes[9..]);
+                (pts, if pes[7] & 0x40 != 0 { stamp(&pes[14..]) } else { pts }, pes[9 + pes[8] as usize])
+            })
+            .collect();
+        // Two display sets of ICS, PDS, 6 ODS, END; decode times never fall.
+        assert_eq!(pes.len(), 2 * 9);
+        assert_eq!(pes.iter().map(|p| p.2).take(9).collect::<Vec<_>>(), [0x18, 0x14, 0x15, 0x15, 0x15, 0x15, 0x15, 0x15, 0x80]);
+        assert!(pes.windows(2).all(|w| w[1].1 >= w[0].1));
+        // The epoch starts with the first picture and the pop-up is usable 0.2 s later; every
+        // segment is decoded (DTS) before the composition is valid (ICS PTS).
+        let ics = pes[0];
+        assert_eq!(ics.1, BASE_PTS + 1);
+        assert!(ics.0 > BASE_PTS && ics.0 < BASE_PTS + 18_000, "{}", ics.0 - BASE_PTS);
+        assert!(pes[1..9].iter().all(|p| p.1 >= ics.1 && p.0 <= ics.0));
+        // Every IG packet of the first set arrives before the first picture is shown, and in its
+        // buffer before its DTS (guard included).
+        let line = timeline(&m2ts);
+        let first_set: Vec<_> = line.iter().filter(|l| l.1 == bd_clip::IG_PID && l.2.is_some_and(|d| d < BASE_PTS + 90_000)).collect();
+        assert!(!first_set.is_empty() && first_set.iter().all(|l| l.0 < BASE_PTS * 300 && l.0 <= l.2.unwrap() * 300 - DTS_GUARD));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -77,6 +77,13 @@ pub fn play_pl(pl: u32) -> Command {
 pub fn play_pl_at_mark(pl: Op, mark: Op) -> Command {
     cmd(0, 2, 2, Some(pl), Some(mark))
 }
+/// `LinkMK`: continues the playing playlist at its mark `mark` (0-based, like `PlayPLatMark`'s).
+/// Branch group, PLAY sub-group, option 5 (libbluray `INSN_LINK_MK`; 0 PlayPL, 1 PlayPLatPI,
+/// 2 PlayPLatMark, 3 TerminatePL, 4 LinkPI). Valid only in IG button commands: libbluray refuses
+/// a link in a movie object.
+pub fn link_mk(mark: u32) -> Command {
+    cmd(0, 2, 5, Some(Op::Imm(mark)), None)
+}
 
 pub fn mov(dst: u32, src: Op) -> Command {
     cmd(2, 0, 1, Some(Op::Gpr(dst)), Some(src))
@@ -258,6 +265,14 @@ mod tests {
         assert_eq!(jump_object(2), [0x21, 0x80, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0]);
         assert_eq!(compare(Op::Gpr(10), Cmp::Eq, Op::Imm(1))[..4], [0x48, 0x40, 2, 0]);
         assert_eq!(play_pl_at_mark(Op::Imm(1), Op::Gpr(1))[..4], [0x42, 0x82, 0, 0]);
+    }
+
+    #[test]
+    fn link_mk_bytes() {
+        // byte 0: op_cnt 1, group branch (0), sub-group PLAY (2) - as PlayPL; byte 1: imm_op1 set,
+        // option 5 (LinkMK); operand 1 = mark number, operand 2 unused.
+        assert_eq!(link_mk(3), [0x22, 0x85, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0]);
+        assert_eq!(link_mk(0x1234)[4..8], [0, 0, 0x12, 0x34]);
     }
 
     #[test]

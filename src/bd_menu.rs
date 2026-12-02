@@ -7,7 +7,8 @@
 //! Registers: `GPR1` chapter mark the next title object starts at, `GPR2` play-all flag,
 //! `GPR6` scratch; with intros also `GPR3` entry (0 fresh, 1 paged: skip the intro), `GPR4`/`GPR5`
 //! kind and index of the dispatcher's target, `GPR7` current page (hook for outros).
-//! Only HDMV (no BD-J, no pop-up menu).
+//! Only HDMV (no BD-J). Every title clip of a Blu-ray menu disc also carries a pop-up IG menu
+//! ([`popup_menu`]): chapters (LinkMK) and audio / subtitle tracks (SetStream, `GPR6` as scratch).
 
 use std::path::{Path, PathBuf};
 
@@ -916,6 +917,7 @@ fn render_page(d: &Draw, p: RenderPageParams<'_>) -> Result<BdPage, LayoutError>
                 down: id_of(&buttons[i].nav.down),
                 left: id_of(&buttons[i].nav.left),
                 right: id_of(&buttons[i].nav.right),
+                normal: 0xFFFF,
                 selected: (2 * i) as u16,
                 activated: (2 * i + 1) as u16,
                 auto_action: buttons[i].auto_action,
@@ -931,6 +933,7 @@ fn render_page(d: &Draw, p: RenderPageParams<'_>) -> Result<BdPage, LayoutError>
             width: fw as u16,
             height: fh as u16,
             frame_rate_code: frame_rate_code(rate),
+            ui_model: 0,
             default_selected: if default_selected_none { None } else { Some(1) },
             palette,
             buttons: ig_buttons,
@@ -1074,6 +1077,215 @@ pub fn render_pages(
         })
         .collect();
     pages.into_iter().collect()
+}
+
+// ---------------------------------------------------------------------------
+// Pop-up menu of a title
+// ---------------------------------------------------------------------------
+
+/// What a title's pop-up menu offers.
+pub struct PopupSpec<'a> {
+    /// The title's video frame and rate (the IG composition must match its clip).
+    pub frame: MenuFrame,
+    pub rate: BdRate,
+    /// Marks of the title's playlist (chapters).
+    pub chapters: usize,
+    /// Labels of the disc's audio / subtitle tracks (stream numbers 1, 2, ...).
+    pub audio: &'a [String],
+    pub subs: &'a [String],
+    /// Label of the "subtitles off" button.
+    pub off: &'a str,
+}
+
+/// Rows of one column of the pop-up; chapter numbers fill up to [`POPUP_CHAPTER_COLS`] columns.
+const POPUP_ROWS: usize = 8;
+const POPUP_CHAPTER_COLS: usize = 5;
+/// Display sets of the pop-up are repeated at least this often (seconds), see [`popup_starts`].
+pub const POPUP_REPEAT_SECS: f64 = 30.0;
+
+/// The pop-up IG menu of a title (`ui_model` 1, opened with the remote's pop-up key): chapter
+/// numbers (LinkMK), audio tracks and subtitles incl. "off" (SetStream), as columns of buttons in
+/// the lower left, drawn with the font and button colours of the layout's first text button so
+/// it matches the top menu. `None` when the title has nothing to choose (one chapter, one audio
+/// track, no subtitles) or the layout has no text element to take the look from.
+/// shortcut: one page, at most `POPUP_CHAPTER_COLS * POPUP_ROWS` chapters and `POPUP_ROWS` tracks per
+/// column (the rest is left out); add pages (SetButtonPage) when longer lists are needed.
+pub fn popup_menu(layout: &CustomLayout, p: &PopupSpec<'_>) -> Option<IgMenu> {
+    let theme = layout.menus.iter().flat_map(|m| &m.elements).filter(|e| matches!(e.content, Content::Text { .. })).min_by_key(|e| e.action.is_none())?;
+    let Content::Text { color, .. } = &theme.content else { return None };
+    let (hl, sel) = button_colors(layout, theme);
+    let states = [parse_color(color).unwrap_or([255, 255, 255]), hl, sel];
+
+    // Columns of (label, commands); the audio choice keeps the subtitle display state (PSR2 bit 31,
+    // see `apply_streams`: SetStream always writes the display flag).
+    type Item = (String, Vec<Command>);
+    let mut columns: Vec<(bool, Vec<Item>)> = Vec::new();
+    if p.chapters > 1 {
+        let chapters: Vec<Item> = (0..p.chapters.min(POPUP_CHAPTER_COLS * POPUP_ROWS)).map(|k| ((k + 1).to_string(), vec![hdmv::link_mk(k as u32)])).collect();
+        columns.extend(chapters.chunks(POPUP_ROWS).map(|c| (true, c.to_vec())));
+    }
+    if p.audio.len() > 1 {
+        let audio = p.audio.iter().take(POPUP_ROWS).enumerate().map(|(k, label)| {
+            let n = hdmv::audio_stream(k as u32 + 1);
+            let cmds = vec![
+                hdmv::mov(TMP, Op::Psr(2)),
+                hdmv::and(TMP, Op::Imm(0x8000_0000)),
+                hdmv::compare(Op::Gpr(TMP), Cmp::Ne, Op::Imm(0)),
+                hdmv::set_stream(n | hdmv::PG_DISPLAY),
+                hdmv::compare(Op::Gpr(TMP), Cmp::Eq, Op::Imm(0)),
+                hdmv::set_stream(n),
+            ];
+            (label.clone(), cmds)
+        });
+        columns.push((false, audio.collect()));
+    }
+    if !p.subs.is_empty() {
+        let subs = p.subs.iter().take(POPUP_ROWS - 1).enumerate().map(|(k, label)| (label.clone(), vec![hdmv::set_stream(hdmv::pg_stream_on(k as u32 + 1))]));
+        columns.push((false, std::iter::once((p.off.to_string(), vec![hdmv::set_stream(0)])).chain(subs).collect()));
+    }
+    if columns.is_empty() {
+        return None;
+    }
+
+    // Grid in frame pixels: unit = 1/18 of the height (60 px at 1080 lines). Chapter columns are
+    // narrow (numbers), track columns wide; a wider gap separates the chapter block from the lists.
+    let (fw, fh) = (p.frame.width, p.frame.height);
+    let u = fh / 18;
+    let gap = u / 6;
+    let rows = columns.iter().map(|c| c.1.len()).max().unwrap_or(1) as u32;
+    let top = fh - 2 * u - rows * (u + gap);
+    let mut x = 2 * u;
+    let mut rects = Vec::new();
+    let mut items = Vec::new();
+    let mut prev_narrow = None;
+    for (narrow, col) in columns {
+        if prev_narrow.is_some() && !(narrow && prev_narrow == Some(true)) {
+            x += u - gap;
+        }
+        let w = if narrow { 2 * u } else { 6 * u };
+        for (r, item) in col.into_iter().enumerate() {
+            let y = top + r as u32 * (u + gap);
+            rects.push(Rect { x0: x, y0: y, x1: (x + w).min(fw), y1: y + u });
+            items.push(item);
+        }
+        x += w + gap;
+        prev_narrow = Some(narrow);
+    }
+
+    // Palette: 0 transparent, 1 the panel, then `LEVELS` glyph coverage steps per state colour.
+    // Fixed (not taken from the anti-aliased pixels): 1 + 3 * LEVELS entries.
+    const LEVELS: u32 = 8;
+    const PANEL: [u8; 4] = [0, 0, 0, 176];
+    let mut palette = vec![[16u8, 128, 128, 0]; 256];
+    let mut rgba = vec![PANEL];
+    for c in states {
+        for l in 1..=LEVELS {
+            let mix = |a: u8, b: u8| ((a as u32 * (LEVELS - l) + b as u32 * l) / LEVELS) as u8;
+            rgba.push([mix(PANEL[0], c[0]), mix(PANEL[1], c[1]), mix(PANEL[2], c[2]), mix(PANEL[3], 255)]);
+        }
+    }
+    for (i, e) in rgba.iter().enumerate() {
+        let [y, cr, cb] = igs::rgb_to_ycrcb(e[0], e[1], e[2]);
+        palette[i + 1] = [y, cr, cb, e[3]];
+    }
+
+    let mut objects = Vec::new();
+    for (i, (r, (label, _))) in rects.iter().zip(&items).enumerate() {
+        let (w, h) = (r.x1 - r.x0, r.y1 - r.y0);
+        let mut c = theme.content.clone();
+        if let Content::Text { text, size, align, wrap, bg_color, shadow, outline_width, padding, .. } = &mut c {
+            *text = label.clone();
+            // Canvas units for a glyph height of ~55 % of the button.
+            *size = h as f32 * 0.55 * layout.canvas.height as f32 / fh as f32;
+            *align = "center".into();
+            (*wrap, *bg_color, *shadow, *outline_width, *padding) = (false, None, false, None, None);
+        }
+        let (_, cov) = draw_text_element(&c, w, h, layout.canvas, p.frame);
+        for s in 0..3u32 {
+            let px: Vec<u8> = (0..w * h)
+                .map(|k| match (cov.at((k % w) as i64, (k / w) as i64).clamp(0.0, 1.0) * LEVELS as f32).round() as u32 {
+                    0 => 1,
+                    l => (2 + s * LEVELS + l - 1) as u8,
+                })
+                .collect();
+            objects.push(IgObject { id: (3 * i as u32 + s) as u16, width: w as u16, height: h as u16, rle: igs::rle_encode(&px, w as usize, h as usize) });
+        }
+    }
+
+    let mut buttons: Vec<MenuButton> = rects
+        .iter()
+        .enumerate()
+        .map(|(i, &rect)| MenuButton {
+            name: format!("b{}", i + 1),
+            template_index: i,
+            location: "CUSTOM".into(),
+            rect,
+            action: ButtonAction::Commands(String::new()),
+            label: None,
+            thumbnail: None,
+            clip: None,
+            nav: Navigation::default(),
+            auto_action: false,
+        })
+        .collect();
+    author::compute_navigation(&mut buttons);
+    let id_of = |name: &Option<String>, own: u16| name.as_ref().and_then(|n| n[1..].parse::<u16>().ok()).unwrap_or(own);
+    let ig_buttons = buttons
+        .iter()
+        .zip(items)
+        .enumerate()
+        .map(|(i, (b, (_, commands)))| {
+            let id = i as u16 + 1;
+            IgButton {
+                id,
+                x: b.rect.x0 as u16,
+                y: b.rect.y0 as u16,
+                up: id_of(&b.nav.up, id),
+                down: id_of(&b.nav.down, id),
+                left: id_of(&b.nav.left, id),
+                right: id_of(&b.nav.right, id),
+                normal: 3 * i as u16,
+                selected: 3 * i as u16 + 1,
+                activated: 3 * i as u16 + 2,
+                auto_action: false,
+                commands,
+            }
+        })
+        .collect();
+    Some(IgMenu {
+        width: fw as u16,
+        height: fh as u16,
+        frame_rate_code: frame_rate_code(p.rate),
+        ui_model: 1,
+        default_selected: Some(1),
+        palette,
+        buttons: ig_buttons,
+        objects,
+        pts: 0,
+    })
+}
+
+/// Display-set starts of a title's pop-up (90 kHz from the clip start, for
+/// [`igs::build_timed_sup`]): the title start, 1 s after every chapter mark and then at least every
+/// [`POPUP_REPEAT_SECS`]. A player that jumps (LinkMK, chapter skip, time search) restarts its IG
+/// decoder empty and only gets the menu back from the next set; one stamped at the mark itself
+/// would arrive (DTS - mux lead) before the mark's IDR, where playback resumes.
+pub fn popup_starts(marks: &[f64], duration_secs: f64) -> Vec<u32> {
+    let mut points: Vec<f64> = marks.iter().filter(|&&m| m > 0.0).map(|m| m + 1.0).chain([duration_secs]).collect();
+    points.sort_by(f64::total_cmp);
+    let mut out = vec![0.0f64];
+    for p in points {
+        while p - out[out.len() - 1] > POPUP_REPEAT_SECS {
+            let next = out[out.len() - 1] + POPUP_REPEAT_SECS;
+            out.push(next);
+        }
+        out.push(p);
+    }
+    // The last set must be complete well before the clip ends (this also drops the end itself).
+    out.retain(|&t| t == 0.0 || t < duration_secs - 2.0);
+    out.dedup_by(|b, a| *b - *a < 1.0);
+    // Tick 1, not 0: a `.sup` DTS of 0 means "none".
+    out.into_iter().map(|t| ((t * 90_000.0) as u32).max(1)).collect()
 }
 
 #[cfg(test)]
@@ -1720,6 +1932,7 @@ mod tests {
                 width: 8,
                 height: 8,
                 frame_rate_code: 1,
+                ui_model: 0,
                 default_selected: None,
                 palette: vec![[16, 128, 128, 0]; 256],
                 buttons: vec![],
@@ -1946,5 +2159,53 @@ mod tests {
         assert_eq!(p.activated.get_pixel(5, 15).0, [sel[0], sel[1], sel[2], 255]);
         assert_eq!(p.selected.get_pixel(30, 40)[3], 0, "the button's own picture stays");
         assert_eq!(warnings.len(), 1, "unknown button");
+    }
+
+    fn popup(chapters: usize, audio: &[&str], subs: &[&str]) -> Option<IgMenu> {
+        let (audio, subs): (Vec<String>, Vec<String>) = (audio.iter().map(|s| s.to_string()).collect(), subs.iter().map(|s| s.to_string()).collect());
+        let rate = BdRate { fps: (24000, 1001), fake_interlaced: false };
+        popup_menu(&layout(), &PopupSpec { frame: MenuFrame::square(1920, 1080), rate, chapters, audio: &audio, subs: &subs, off: "Off" })
+    }
+
+    #[test]
+    fn popup_menu_offers_chapters_and_tracks() {
+        assert!(popup(1, &["eng"], &[]).is_none(), "nothing to choose");
+        let ig = popup(12, &["English", "Deutsch"], &["English"]).unwrap();
+        assert_eq!((ig.ui_model, ig.default_selected, ig.width, ig.height, ig.frame_rate_code), (1, Some(1), 1920, 1080, 1));
+        // 12 chapters (two columns of 8 + 4), 2 audio, off + 1 subtitle.
+        assert_eq!(ig.buttons.len(), 16);
+        assert_eq!(ig.objects.len(), 3 * 16);
+        assert_eq!(ig.buttons[3].commands, vec![hdmv::link_mk(3)]);
+        let audio2 = &ig.buttons[13].commands;
+        assert_eq!((audio2.len(), audio2[3], audio2[5]), (6, hdmv::set_stream(hdmv::audio_stream(2) | hdmv::PG_DISPLAY), hdmv::set_stream(hdmv::audio_stream(2))));
+        assert_eq!(ig.buttons[14].commands, vec![hdmv::set_stream(0)]);
+        assert_eq!(ig.buttons[15].commands, vec![hdmv::set_stream(hdmv::pg_stream_on(1))]);
+        for b in &ig.buttons {
+            assert!(!b.auto_action && (b.normal, b.selected, b.activated) == (3 * (b.id - 1), 3 * (b.id - 1) + 1, 3 * (b.id - 1) + 2));
+            for n in [b.up, b.down, b.left, b.right] {
+                assert!((1..=16).contains(&n), "neighbour {n} of button {}", b.id);
+            }
+            let o = &ig.objects[b.normal as usize];
+            assert!(b.x as u32 + o.width as u32 <= 1920 && b.y as u32 + o.height as u32 <= 1080);
+        }
+        // Chapter 1 goes down to chapter 2 and right to chapter 9 (second column).
+        assert_eq!((ig.buttons[0].down, ig.buttons[0].right), (2, 9));
+        // Normal pictures carry the panel (index 1) and glyph pixels of the normal colour range only.
+        let px = crate::subpic::decode_pgs_rle(&ig.objects[0].rle, ig.objects[0].width as u32, ig.objects[0].height as u32);
+        assert!(px.contains(&1) && px.iter().any(|&p| p > 1) && px.iter().all(|&p| (1..=9).contains(&p)));
+        // The set fits the 1 MiB IG buffer with room to spare.
+        let sup = igs::build_timed_sup(&ig, &[1]);
+        assert!(sup.len() < 256 * 1024, "{} bytes", sup.len());
+        println!("pop-up display set: {} bytes", sup.len());
+        // Many chapters are capped at one page.
+        assert_eq!(popup(99, &["a"], &[]).unwrap().buttons.len(), POPUP_CHAPTER_COLS * POPUP_ROWS);
+    }
+
+    #[test]
+    fn popup_sets_repeat_after_marks_and_every_30_s() {
+        let s = |t: f64| (t * 90_000.0) as u32;
+        assert_eq!(popup_starts(&[0.0, 10.0, 100.0], 125.0), vec![1, s(11.0), s(41.0), s(71.0), s(101.0)]);
+        // Marks too close to the end or to each other add nothing.
+        assert_eq!(popup_starts(&[0.0, 5.0, 5.5, 19.5], 20.0), vec![1, s(6.0)]);
     }
 }

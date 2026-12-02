@@ -24,6 +24,8 @@ pub struct IgButton {
     pub down: u16,
     pub left: u16,
     pub right: u16,
+    /// Object of the normal state; 0xFFFF = none (the menu video shows the button).
+    pub normal: u16,
     pub selected: u16,
     pub activated: u16,
     /// `auto_action_flag`: the commands run as soon as the button is selected.
@@ -37,6 +39,9 @@ pub struct IgMenu {
     pub height: u16,
     /// Frame-rate code of the video (BD: 1 = 24000/1001, 2 = 24, 3 = 25, 4 = 30000/1001, 6 = 50, 7 = 60000/1001).
     pub frame_rate_code: u8,
+    /// `user_interface_model`: 0 = always on (menu clips), 1 = pop-up (title clips, opened with the
+    /// remote's pop-up key).
+    pub ui_model: u8,
     /// Button selected on entry; `None` = 0xFFFF (take it from PSR10, survives menu loops).
     pub default_selected: Option<u16>,
     /// 256 entries of `[Y, Cr, Cb, alpha]`.
@@ -127,7 +132,8 @@ pub(crate) fn ods_segments(pts: u32, dts: u32, o: &IgObject) -> Vec<Vec<u8>> {
     out
 }
 
-fn ics_payload(m: &IgMenu) -> Vec<u8> {
+/// `state`: composition_state, 0x80 epoch start, 0x40 acquisition point.
+fn ics_payload(m: &IgMenu, state: u8) -> Vec<u8> {
     let mut page = Vec::new();
     page.push(0); // page id
     page.push(0); // version
@@ -149,8 +155,8 @@ fn ics_payload(m: &IgMenu) -> Vec<u8> {
         for n in [b.up, b.down, b.left, b.right] {
             page.extend(n.to_be_bytes());
         }
-        page.extend(0xFFFFu16.to_be_bytes()); // normal: start / end / repeat (nothing)
-        page.extend(0xFFFFu16.to_be_bytes());
+        page.extend(b.normal.to_be_bytes()); // normal: start / end object, no repeat
+        page.extend(b.normal.to_be_bytes());
         page.push(0);
         page.push(0xFF); // selected sound
         page.extend(b.selected.to_be_bytes());
@@ -164,9 +170,11 @@ fn ics_payload(m: &IgMenu) -> Vec<u8> {
             page.extend(c);
         }
     }
-    // interactive_composition: stream_model 0 (multiplexed) and ui_model 0 (always on) are one
-    // zero byte, followed by the two 33-bit time-out PTS fields (0 = none).
+    // interactive_composition: stream_model (bit 7, 0 = multiplexed), ui_model (bit 6), 6 reserved
+    // bits; stream_model 0 is followed by the two 33-bit time-out PTS fields, each behind 7
+    // reserved bits (0 = none). libbluray `_decode_interactive_composition`.
     let mut ic = vec![0u8; 11];
+    ic[0] = (m.ui_model & 1) << 6;
     ic.extend([0, 0, 0]); // user_time_out_duration
     ic.push(1); // pages
     ic.extend(page);
@@ -175,28 +183,74 @@ fn ics_payload(m: &IgMenu) -> Vec<u8> {
     p.extend(m.height.to_be_bytes());
     p.push(m.frame_rate_code << 4);
     p.extend(0u16.to_be_bytes()); // composition number
-    p.push(0x80); // epoch start
+    p.push(state);
     p.push(0xC0); // first and last in sequence
     p.extend(&(ic.len() as u32).to_be_bytes()[1..]);
     p.extend(ic);
     p
 }
 
-/// The whole `.sup`: ICS, PDS, one ODS group per object, END.
-pub fn build_sup(m: &IgMenu) -> Vec<u8> {
-    let mut out = segment(m.pts, 0, 0x18, &ics_payload(m));
+fn pds_payload(m: &IgMenu) -> Vec<u8> {
     let mut pds = vec![0, 0];
     for (i, e) in m.palette.iter().enumerate().take(256) {
         pds.push(i as u8);
         pds.extend(e);
     }
-    out.extend(segment(m.pts, 0, 0x14, &pds));
+    pds
+}
+
+/// The whole `.sup`: ICS, PDS, one ODS group per object, END.
+pub fn build_sup(m: &IgMenu) -> Vec<u8> {
+    let mut out = segment(m.pts, 0, 0x18, &ics_payload(m, 0x80));
+    out.extend(segment(m.pts, 0, 0x14, &pds_payload(m)));
     for o in &m.objects {
         for s in ods_segments(m.pts, 0, o) {
             out.extend(s);
         }
     }
     out.extend(segment(m.pts, 0, 0x80, &[]));
+    out
+}
+
+/// IG decoder model (BD-ROM graphics): objects decode at Rd = 64 Mbit/s (8 Mpixel/s of 8-bit
+/// indices), the graphics plane is written at Rc = 128 Mbit/s (16 Mpixel/s).
+const IG_DECODE_PX: u64 = 8_000_000;
+const IG_PLANE_PX: u64 = 16_000_000;
+
+/// 90 kHz ticks to process `px` pixels at `rate` pixels/s (rounded up).
+fn ticks(px: u64, rate: u64) -> u32 {
+    (px * 90_000).div_ceil(rate) as u32
+}
+
+/// `.sup` of a menu multiplexed into a playing title (the pop-up): one display set per entry of
+/// `starts` (90 kHz, ascending, > 0 since a DTS of 0 means "none" in the `.sup` header). The first
+/// is the epoch start, the others are acquisition points with the same composition, so a player
+/// that jumped into the clip (its IG decoder starts empty) picks the menu up again. Unlike
+/// [`build_sup`] the stamps follow the decoder model: the ICS and PDS are decoded at the start,
+/// the objects one after another at Rd, and the composition is valid (ICS PTS) once the last one is
+/// decoded and the plane is cleared. `m.pts` is not used. A start inside the previous set's decode
+/// window is skipped.
+pub fn build_timed_sup(m: &IgMenu, starts: &[u32]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut busy_until = 0u32;
+    for &s in starts {
+        if s == 0 || (!out.is_empty() && s <= busy_until) {
+            continue;
+        }
+        let mut t = s;
+        let mut ods = Vec::new();
+        for o in &m.objects {
+            let end = t + ticks(o.width as u64 * o.height as u64, IG_DECODE_PX);
+            ods.extend(ods_segments(end, t, o).concat());
+            t = end;
+        }
+        let valid = t + ticks(m.width as u64 * m.height as u64, IG_PLANE_PX);
+        out.extend(segment(valid, s, 0x18, &ics_payload(m, if busy_until == 0 { 0x80 } else { 0x40 })));
+        out.extend(segment(s, 0, 0x14, &pds_payload(m)));
+        out.extend(ods);
+        out.extend(segment(t, 0, 0x80, &[]));
+        busy_until = valid;
+    }
     out
 }
 
@@ -235,11 +289,12 @@ mod tests {
             width: 1920,
             height: 1080,
             frame_rate_code: 1,
+            ui_model: 0,
             default_selected: Some(1),
             palette: vec![[16, 128, 128, 0], [235, 128, 128, 255]],
             buttons: vec![
-                IgButton { id: 1, x: 100, y: 100, up: 1, down: 2, left: 1, right: 1, selected: 1, activated: 1, auto_action: false, commands: vec![[0; 12]] },
-                IgButton { id: 2, x: 100, y: 300, up: 1, down: 2, left: 2, right: 2, selected: 1, activated: 1, auto_action: true, commands: vec![] },
+                IgButton { id: 1, x: 100, y: 100, up: 1, down: 2, left: 1, right: 1, normal: 0xFFFF, selected: 1, activated: 1, auto_action: false, commands: vec![[0; 12]] },
+                IgButton { id: 2, x: 100, y: 300, up: 1, down: 2, left: 2, right: 2, normal: 0xFFFF, selected: 1, activated: 1, auto_action: true, commands: vec![] },
             ],
             objects: vec![IgObject { id: 1, width: 4, height: 2, rle: rle_encode(&[1; 8], 4, 2) }],
             pts: 90_000,
@@ -307,6 +362,52 @@ mod tests {
         assert_eq!(ods[1].1[3], 0x00);
         assert_eq!(ods[2].1[3], 0x40);
         assert_eq!(ods.iter().map(|s| s.1.len()).sum::<usize>(), 150_000 + 11 + 4 + 4);
+    }
+
+    #[test]
+    fn ui_model_bit() {
+        let mut m = menu();
+        // 12-byte composition header (state at 7, 24-bit IC length at 9), then IC byte 0.
+        assert_eq!(parse(&build_sup(&m))[0].1[7], 0x80);
+        assert_eq!(parse(&build_sup(&m))[0].1[12], 0x00);
+        m.ui_model = 1;
+        let ics = &parse(&build_sup(&m))[0].1;
+        assert_eq!(ics[12], 0x40, "stream_model 0, ui_model 1");
+        // The two time-out PTS fields of stream_model 0 stay (10 zero bytes), then user_time_out_duration.
+        assert_eq!(&ics[13..23], &[0; 10]);
+        assert_eq!(ics[26], 1, "one page");
+    }
+
+    #[test]
+    fn timed_sets_follow_the_decoder_model() {
+        let mut m = menu();
+        m.ui_model = 1;
+        m.objects.push(IgObject { id: 2, width: 800, height: 100, rle: rle_encode(&[1; 80_000], 800, 100) });
+        let sup = build_timed_sup(&m, &[1, 100, 900_000]);
+        crate::bd_mux::validate_sup(&sup).unwrap();
+        // (type, pts, dts, payload)
+        let mut segs = Vec::new();
+        let mut i = 0;
+        while i < sup.len() {
+            let n = |at: usize| u32::from_be_bytes(sup[i + at..i + at + 4].try_into().unwrap());
+            let len = u16::from_be_bytes([sup[i + 11], sup[i + 12]]) as usize;
+            segs.push((sup[i + 10], n(2), n(6), sup[i + 13..i + 13 + len].to_vec()));
+            i += 13 + len;
+        }
+        // `100` lies inside the first set's decode window: two sets, epoch start + acquisition point.
+        let ics: Vec<_> = segs.iter().filter(|s| s.0 == 0x18).collect();
+        assert_eq!(ics.iter().map(|s| (s.2, s.3[7])).collect::<Vec<_>>(), [(1, 0x80), (900_000, 0x40)]);
+        // First set: ICS, PDS, ODS (id 1: 8 px, id 2: 80 000 px = 900 ticks), END; DTS never falls.
+        let first: Vec<_> = segs.iter().take_while(|s| s.2 < 900_000 && s.1 < 900_000).collect();
+        assert_eq!(first.iter().map(|s| s.0).collect::<Vec<_>>(), [0x18, 0x14, 0x15, 0x15, 0x80]);
+        let dts = |s: &(u8, u32, u32, Vec<u8>)| if s.2 == 0 { s.1 } else { s.2 };
+        assert!(segs.windows(2).all(|w| dts(&w[1]) >= dts(&w[0])));
+        let (o1, o2) = (first[2], first[3]);
+        assert_eq!((o1.2, o1.1), (1, 2));
+        assert_eq!((o2.2, o2.1), (2, 902));
+        // Valid once the last object is decoded and the 1920x1080 plane is written (11 664 ticks).
+        assert_eq!(first[0].1, 902 + 11_664);
+        assert_eq!(first[4].1, 902);
     }
 
     #[test]

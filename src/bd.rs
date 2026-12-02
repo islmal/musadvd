@@ -1335,9 +1335,26 @@ pub async fn build_bd(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send)) 
     let bdmv_dir = bd_root.join("BDMV");
     crate::bd_mux::create_skeleton(&bdmv_dir).at(&bdmv_dir)?;
     let mut mux_log = String::new();
+    // shortcut: no pop-up on AVCHD (its HDMV subset is not verified for pop-up IG); revisit with a
+    // player test.
+    let popup_layout = menu_layout.filter(|_| !opts.disc.is_avchd());
+    let off_label = crate::i18n::tr_key(opts.ui_lang, "layout.aus").unwrap_or_else(|| "Off".into());
     for i in 0..titles.len() {
         cancel.check()?;
-        let job = project.mux_job(i, menu_count + i, &work, &bdmv_dir);
+        let mut job = project.mux_job(i, menu_count + i, &work, &bdmv_dir);
+        if let Some(menu_look) = popup_layout {
+            let t = &titles[i];
+            let (w, h) = t.resolution.frame_size(TvStandard::Pal);
+            // Marks the playlist keeps (bd_clip drops those past the clip end; 1 s of margin).
+            let chapters = job.chapters.iter().filter(|&&c| c < job.duration_secs - 1.0).count();
+            let (audio, subs) = (t.audio_labels(&layout), t.subtitle_labels());
+            let spec = bd_menu::PopupSpec { frame: MenuFrame::square(w, h), rate: t.rate, chapters, audio: &audio, subs: &subs, off: &off_label };
+            if let Some(ig) = bd_menu::popup_menu(menu_look, &spec) {
+                let sup = work.join(format!("{}_popup.sup", t.stem));
+                std::fs::write(&sup, crate::igs::build_timed_sup(&ig, &bd_menu::popup_starts(&job.chapters, job.duration_secs))).at(&sup)?;
+                job.subs.push(crate::bd_mux::SubSpec { sup, lang: *b"und", ig: true });
+            }
+        }
         mux_log.push_str(&cancellable(cancel, crate::bd_mux::mux_title(&tools, &job)).await?);
     }
     let nav = menus.as_ref().map_or_else(|| bd_menu::plan_without_menus(titles.len()), |m| m.nav.clone());
