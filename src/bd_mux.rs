@@ -67,8 +67,10 @@ pub fn crc32_mpeg(data: &[u8]) -> u32 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Video { idr: bool },
-    /// AC-3 / DTS: private stream 1 with the PES extension 0x71.
+    /// AC-3 / DTS (core): extended stream 0xFD with the PES extension 0x71.
     CoreAudio,
+    /// DTS-HD extension substream: its own PES after the core's, same PTS, extension 0x72.
+    AudioExtension,
     /// LPCM and subtitle segments: private stream 1.
     Private,
 }
@@ -87,9 +89,10 @@ pub struct Au {
 
 fn pes_bytes(au: &Au) -> Vec<u8> {
     let (sid, ext) = match au.kind {
-        Kind::Video { .. } => (0xE0, false),
-        Kind::CoreAudio => (0xFD, true),
-        Kind::Private => (0xBD, false),
+        Kind::Video { .. } => (0xE0, None),
+        Kind::CoreAudio => (0xFD, Some(0x71)),
+        Kind::AudioExtension => (0xFD, Some(0x72)),
+        Kind::Private => (0xBD, None),
     };
     let with_dts = au.dts != au.pts;
     let stamp = |marker: u8, t: i64| {
@@ -101,13 +104,13 @@ fn pes_bytes(au: &Au) -> Vec<u8> {
     if with_dts {
         hdr_data.extend(stamp(0x11, au.dts));
     }
-    if ext {
-        hdr_data.extend([0x01, 0x81, 0x71]);
+    if let Some(id) = ext {
+        hdr_data.extend([0x01, 0x81, id]);
     }
     let total = 3 + hdr_data.len() + au.payload.len();
     let mut v = vec![0, 0, 1, sid];
     v.extend((if total <= 0xFFFF { total as u16 } else { 0 }).to_be_bytes());
-    v.extend([0x84, (if with_dts { 0xC0 } else { 0x80 }) | u8::from(ext), hdr_data.len() as u8]);
+    v.extend([0x84, (if with_dts { 0xC0 } else { 0x80 }) | u8::from(ext.is_some()), hdr_data.len() as u8]);
     v.extend(hdr_data);
     v.extend(&au.payload);
     v
@@ -226,14 +229,16 @@ impl<W: Write> Packetizer<W> {
         Ok(())
     }
 
-    /// The PES as TS packets of `pid`; returns their count.
-    fn pes(&mut self, pid: u16, data: &[u8]) -> u32 {
+    /// The PES as TS packets of `pid`; returns their count. `priority` sets `transport_priority`
+    /// on every packet.
+    fn pes(&mut self, pid: u16, data: &[u8], priority: bool) -> u32 {
         let mut n = 0;
         for (i, chunk) in data.chunks(184).enumerate() {
             let mut ts = [0xFFu8; 188];
             let cc = self.next_cc(pid);
             let (pusi, afc) = (if i == 0 { 0x40 } else { 0 }, if chunk.len() < 184 { 0x30 } else { 0x10 });
-            ts[..4].copy_from_slice(&[0x47, pusi | (pid >> 8) as u8, pid as u8, afc | cc]);
+            let tp = if priority { 0x20 } else { 0 };
+            ts[..4].copy_from_slice(&[0x47, pusi | tp | (pid >> 8) as u8, pid as u8, afc | cc]);
             let stuffing = 184 - chunk.len();
             if stuffing == 0 {
                 ts[4..].copy_from_slice(chunk);
@@ -270,7 +275,10 @@ impl<W: Write> Packetizer<W> {
             _ => {}
         }
         let spn = self.count();
-        let n = self.pes(au.pid, &pes_bytes(au));
+        // AC-3 and DTS core packets carry transport_priority (as from tsMuxeR): the PS4 feeds its
+        // DTS decoder only those, so DTS without it stayed silent; DTS-HD extension, LPCM and
+        // everything else go without.
+        let n = self.pes(au.pid, &pes_bytes(au), au.kind == Kind::CoreAudio);
         if let Kind::Video { idr: true } = au.kind {
             if self.ep.last().is_none_or(|e| au.pts as u64 > e.pts) {
                 self.ep.push(EpEntry { pts: au.pts as u64, spn, len: (n + 1) * bd_clip::PACKET as u32 });
@@ -783,16 +791,16 @@ fn dts_hd_exss_info(ex: &[u8]) -> Option<(u8, u32)> {
     Some((channels, RATES[rate_idx & 15]))
 }
 
-fn dts_info(f: &[u8]) -> Option<(AudioInfo, u32)> {
+/// Samples and sample rate of a DTS core frame.
+fn dts_core(f: &[u8]) -> Option<(u32, u32)> {
     if f.len() < 16 || f[..4] != [0x7F, 0xFE, 0x80, 0x01] {
         return None;
     }
-    let nblks = bits(f, 39, 7);
-    let core_size = bits(f, 46, 14) as usize + 1;
-    let (amode, sfreq) = (bits(f, 60, 6), bits(f, 66, 4));
-    let lfe = bits(f, 66 + 4 + 5 + 5 + 3 + 1 + 1, 2) != 0;
-    const CH: [u8; 16] = [1, 2, 2, 2, 2, 3, 3, 4, 4, 5, 6, 6, 6, 7, 8, 8];
-    let core_rate = match sfreq {
+    Some(((bits(f, 39, 7) + 1) * 32, dts_core_rate(bits(f, 66, 4))))
+}
+
+fn dts_core_rate(sfreq: u32) -> u32 {
+    match sfreq {
         1 => 8000,
         2 => 16000,
         3 => 32000,
@@ -801,11 +809,17 @@ fn dts_info(f: &[u8]) -> Option<(AudioInfo, u32)> {
         8 => 44100,
         11 => 12000,
         12 => 24000,
-        13 => 48000,
         _ => 48000,
-    };
+    }
+}
+
+fn dts_info(f: &[u8]) -> Option<(AudioInfo, u32)> {
+    let (core_samples, core_rate) = dts_core(f)?;
+    let core_size = bits(f, 46, 14) as usize + 1;
+    let amode = bits(f, 60, 6);
+    let lfe = bits(f, 66 + 4 + 5 + 5 + 3 + 1 + 1, 2) != 0;
+    const CH: [u8; 16] = [1, 2, 2, 2, 2, 3, 3, 4, 4, 5, 6, 6, 6, 7, 8, 8];
     let core_channels = CH[amode as usize & 15] + u8::from(lfe);
-    let core_samples = (nblks + 1) * 32;
     let (channels, rate) = match f.get(core_size..).and_then(dts_hd_exss_info) {
         Some((hd_ch, hd_rate)) => (hd_ch.max(core_channels), hd_rate.max(core_rate)),
         None => (core_channels, core_rate),
@@ -816,6 +830,13 @@ fn dts_info(f: &[u8]) -> Option<(AudioInfo, u32)> {
         core_samples
     };
     Some((AudioInfo { channels, rate, descriptor_tail: [0; 4] }, samples))
+}
+
+/// Length of the DTS core of a frame that continues with a DTS-HD extension substream (sync
+/// 0x64582025); `None` for a core-only frame.
+fn dts_core_len(f: &[u8]) -> Option<usize> {
+    let core = bits(f, 46, 14) as usize + 1;
+    (f.len() > core + 4 && f[core..core + 4] == [0x64, 0x58, 0x20, 0x25]).then_some(core)
 }
 
 /// BD LPCM access unit: 4-byte header (size, channel assignment + rate, bits).
@@ -864,12 +885,23 @@ impl AudioClock {
             return Ok(self.lpcm_frames(pid));
         }
         let (info, frame) = if self.codec == Codec::Ac3 { ac3_info(&pes.payload) } else { dts_info(&pes.payload) }.ok_or_else(bad)?;
-        self.info.get_or_insert(info);
-        let rate = self.info.map_or(48000, |i| i.rate) as u64;
+        let rate = self.info.get_or_insert(info).rate as u64;
+        // DTS(-HD) frames are timed by their core (the substream header lacks its rate fields in most
+        // frames): the core's duration counted at the track's rate.
+        let frame = match self.codec {
+            Codec::Ac3 => frame as u64,
+            _ => dts_core(&pes.payload).map_or(frame as u64, |(samples, core_rate)| samples as u64 * rate / core_rate as u64),
+        };
         let pts = BASE_PTS + (self.samples * 90_000 / rate) as i64;
-        self.samples += frame as u64;
+        self.samples += frame;
         let dur = (self.samples * 90_000 / rate) as i64 - (pts - BASE_PTS);
-        Ok(vec![Au { pid, kind: Kind::CoreAudio, pts, dts: pts, dur, payload: pes.payload }])
+        let mut payload = pes.payload;
+        // DTS-HD: the core and the extension substream go into separate PES (as on pressed discs
+        // and from tsMuxeR); a single PES with both made the PS4 reject every DTS track of the title.
+        let ext = (self.codec != Codec::Ac3).then(|| dts_core_len(&payload)).flatten().map(|core| payload.split_off(core));
+        let mut aus = vec![Au { pid, kind: Kind::CoreAudio, pts, dts: pts, dur, payload }];
+        aus.extend(ext.map(|payload| Au { pid, kind: Kind::AudioExtension, pts, dts: pts, dur, payload }));
+        Ok(aus)
     }
 
     /// ffmpeg's LPCM frames are 7.5 ms; BD LPCM access units are 5 ms (240 samples at 48 kHz),
@@ -1271,6 +1303,27 @@ mod tests {
         assert_eq!(pid(packets as usize - 1), 0x1FFF);
     }
 
+    #[test]
+    fn only_core_audio_packets_carry_transport_priority() {
+        let streams = vec![Stream { pid: bd_clip::VIDEO_PID, codec: Codec::H264, lang: *b"und", attr: 0x61, es_info: vec![] }];
+        let mut out = Vec::new();
+        {
+            let mut p = Packetizer::new(&mut out, streams);
+            let payload = [&[0, 0, 0, 1, 0x67][..], &[0, 0, 1, 0x65], &[0xAA; 500]].concat();
+            p.au(&Au { pid: bd_clip::VIDEO_PID, kind: Kind::Video { idr: true }, pts: BASE_PTS, dts: BASE_PTS - 7508, dur: 3754, payload }).unwrap();
+            let audio = |kind, len| Au { pid: bd_clip::AUDIO_PID, kind, pts: BASE_PTS, dts: BASE_PTS, dur: 960, payload: vec![0x55; len] };
+            p.au(&audio(Kind::CoreAudio, 400)).unwrap();
+            p.au(&audio(Kind::AudioExtension, 300)).unwrap();
+            p.au(&Au { pid: bd_clip::AUDIO_PID + 1, kind: Kind::Private, pts: BASE_PTS, dts: BASE_PTS, dur: 450, payload: vec![0x66; 300] }).unwrap();
+            p.finish().unwrap();
+        }
+        // (PID, transport_priority) of every packet, then per PES (the extension starts the second run on 0x1100).
+        let flags: Vec<(u16, bool)> = out.chunks(192).map(|p| ((u16::from(p[5] & 0x1F) << 8) | u16::from(p[6]), p[5] & 0x20 != 0)).collect();
+        let core: Vec<bool> = flags.iter().filter(|f| f.0 == bd_clip::AUDIO_PID).map(|f| f.1).collect();
+        assert_eq!(core, [true, true, true, false, false], "3 core packets with priority, 2 extension packets without");
+        assert!(flags.iter().filter(|f| f.0 != bd_clip::AUDIO_PID).all(|f| !f.1), "video, LPCM, PSI, PCR and padding without");
+    }
+
     fn push_bits(v: &mut Vec<u8>, bit_pos: &mut usize, val: u64, n: usize) {
         for i in (0..n).rev() {
             let byte = *bit_pos / 8;
@@ -1345,6 +1398,10 @@ mod tests {
         let au2 = clock.au(Pes { pts: Some(0), dts: None, payload: frame }, bd_clip::AUDIO_PID).unwrap();
         assert_eq!(au1[0].kind, Kind::CoreAudio);
         assert_eq!((au1[0].pts, au1[0].dur), (BASE_PTS, 960));
+        // Core and extension substream are separate PES with the same PTS (extension 0x71 / 0x72).
+        assert_eq!((au1.len(), au1[1].kind, au1[1].pts), (2, Kind::AudioExtension, BASE_PTS));
+        assert_eq!((au1[0].payload.len(), &au1[1].payload[..4]), (100, &[0x64, 0x58, 0x20, 0x25][..]));
+        assert_eq!(pes_bytes(&au1[1])[14..17], [0x01, 0x81, 0x72]);
         assert_eq!((au2[0].pts, au2[0].dur), (BASE_PTS + 960, 960));
 
         // Stream attributes & PMT coding types for 0x85 / 0x86.
