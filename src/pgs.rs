@@ -124,16 +124,16 @@ pub fn build_sup_from_pictures(pictures: &[Picture], canvas_size: (u32, u32), fp
     let plane = ticks(w as u64 * h as u64, 32_000_000);
     let mut out = Vec::new();
     let mut number = 0u16;
-    // objects: (object/window id, x, y), not cropped.
-    let mut pcs = |state: u8, objects: &[(u8, u16, u16)]| {
+    // objects: (object/window id, forced, x, y), not cropped.
+    let mut pcs = |state: u8, objects: &[(u8, bool, u16, u16)]| {
         let mut p = Vec::new();
         p.extend((w as u16).to_be_bytes());
         p.extend((h as u16).to_be_bytes());
         p.extend([code]);
         p.extend(number.to_be_bytes());
         p.extend([state, 0, 0, objects.len() as u8]);
-        for &(id, x, y) in objects {
-            p.extend([0, id, id, 0]);
+        for &(id, forced, x, y) in objects {
+            p.extend([0, id, id, if forced { 0x40 } else { 0 }]);
             p.extend(x.to_be_bytes());
             p.extend(y.to_be_bytes());
         }
@@ -215,7 +215,9 @@ pub fn build_sup_from_pictures(pictures: &[Picture], canvas_size: (u32, u32), fp
                 let dts = start.saturating_sub(lead + 1).max(prev_end_pts + 1).min(start - 1);
                 let wds_pts = start.saturating_sub(win).max(dts);
                 let end_pts = (dts + ticks(area, 16_000_000)).min(start - 1).max(dts);
-                let shown: Vec<(u8, u16, u16)> = (0..2).filter(|&s| !groups[k][s].is_empty()).map(|s| (s as u8, split[s].0 as u16, split[s].1 as u16)).collect();
+                // shortcut: pictures of mixed forced state sharing one window count as not forced (as the decoder reads them); different rows keep their own flag.
+                let shown: Vec<(u8, bool, u16, u16)> =
+                    (0..2).filter(|&s| !groups[k][s].is_empty()).map(|s| (s as u8, groups[k][s].iter().all(|p| p.forced), split[s].0 as u16, split[s].1 as u16)).collect();
                 out.extend(segment(start, dts, 0x16, &pcs(if k == 0 { 0x80 } else { 0 }, &shown)));
                 out.extend(segment(wds_pts, dts, 0x17, &wds(&split)));
                 if k == 0 {
@@ -296,7 +298,7 @@ pub fn build_sup_from_pictures(pictures: &[Picture], canvas_size: (u32, u32), fp
                 let ods = ods_segments(end_pts, dts, &IgObject { id: 0, width: iw as u16, height: ih as u16, rle });
 
                 let window = (x, y, iw as u32, ih as u32);
-                out.extend(segment(start, dts, 0x16, &pcs(0x80, &[(0, x as u16, y as u16)])));
+                out.extend(segment(start, dts, 0x16, &pcs(0x80, &[(0, iv.active.iter().all(|p| p.forced), x as u16, y as u16)])));
                 out.extend(segment(wds_pts, dts, 0x17, &wds(&[window])));
                 out.extend(segment(dts, 0, 0x14, &pds));
                 out.extend(ods.concat());
@@ -706,6 +708,30 @@ mod tests {
         let decoded = crate::subpic::decode_pgs(&sup).unwrap();
         assert_eq!(decoded.pictures.len(), 1);
         assert!((decoded.pictures[0].end - 2.0).abs() < 0.05);
+    }
+
+    fn forced_pic(start: f64, end: f64, y: u32, forced: bool) -> Picture {
+        let image = image::RgbaImage::from_pixel(300, 60, image::Rgba([255, 255, 255, 255]));
+        Picture { start, end, forced, x: 100, y, image }
+    }
+
+    #[test]
+    fn forced_flag_round_trips() {
+        let pics = [forced_pic(1.0, 2.0, 900, true), forced_pic(3.0, 4.0, 900, false), forced_pic(5.0, 6.0, 900, true)];
+        let sup = build_sup_from_pictures(&pics, (1920, 1080), (24000, 1001));
+        let flags: Vec<bool> = crate::subpic::decode_pgs(&sup).unwrap().pictures.iter().map(|p| p.forced).collect();
+        assert_eq!(flags, [true, false, true]);
+    }
+
+    #[test]
+    fn overlapping_forced_and_regular_pictures_keep_their_own_flags() {
+        // Different rows overlap in time: two windows, each object carries its own flag.
+        let pics = [forced_pic(1.0, 4.0, 100, true), forced_pic(2.0, 3.0, 900, false)];
+        let sup = build_sup_from_pictures(&pics, (1920, 1080), (24000, 1001));
+        let flags: Vec<u8> = parse(&sup).iter().filter(|s| s.0 == 0x16).flat_map(|s| s.3[11..].chunks(8).filter(|o| o.len() == 8).map(|o| o[3]).collect::<Vec<_>>()).collect();
+        assert!(flags.contains(&0x40) && flags.contains(&0), "{flags:?}");
+        let mid = &crate::subpic::decode_pgs(&sup).unwrap().pictures[1];
+        assert!(!mid.forced, "mixed composition is not forced");
     }
 
     #[test]
