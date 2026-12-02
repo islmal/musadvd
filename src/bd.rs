@@ -681,9 +681,11 @@ async fn build_menus(
     let BuildMenusParams { layout, titles, groups, disc, opts, rate, work, jobs } = p;
     let cancel = &opts.cancel;
     let template = |e: crate::layout::LayoutError| BuildError::Template(e.to_string());
-    // The setting switches the layout's intros off; without intro data nothing else changes.
+    // The setting switches the layout's intros off; without intro data nothing else changes. Still
+    // menus (no motion_menu) too: an intro planned here would put the IG and the loop mark behind
+    // a one-frame clip, so the buttons never appear.
     let silent;
-    let layout = if layout.animations && !opts.menu_animations {
+    let layout = if layout.animations && !(opts.menu_animations && opts.motion_menu) {
         silent = crate::layout::CustomLayout { animations: false, ..layout.clone() };
         &silent
     } else {
