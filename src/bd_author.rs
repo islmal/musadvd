@@ -109,6 +109,7 @@ impl BdProject {
                         AudioKind::Dts => Codec::Dts,
                         AudioKind::DtsHdHr => Codec::DtsHdHr,
                         AudioKind::DtsHdMa => Codec::DtsHdMa,
+                        AudioKind::TrueHd => Codec::TrueHd,
                         AudioKind::Lpcm => Codec::Lpcm,
                     };
                     (codec, lang_bytes(lang.as_deref()))

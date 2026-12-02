@@ -480,7 +480,7 @@ function audioLabel(t: Title, a: AudioTrack): string {
   return state.settings?.track_label_mode === "generic" ? own : `${own} (${audioChoice(t, a).layout})`;
 }
 
-const CODEC_NAMES = { ac3: "AC-3", dts: "DTS", lpcm: "LPCM" } as const;
+const CODEC_NAMES = { ac3: "AC-3", dts: "DTS", truehd: "TrueHD", lpcm: "LPCM" } as const;
 
 /** The frame menus are designed for: `PAL` / `NTSC`, or `BD1080` / `BD720` on a Blu-ray. */
 function frameName(): string {

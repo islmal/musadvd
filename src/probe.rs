@@ -591,7 +591,8 @@ pub async fn measure_dtshd_ma(ffprobe: &Path, info: &mut MediaInfo, only: Option
     let duration = info.duration_secs;
     let path = info.path.clone();
     for (i, a) in info.audio.iter_mut().enumerate() {
-        let is_ma = a.codec == "dts" && a.profile.as_deref().is_some_and(|p| p.contains("MA"));
+        // TrueHD: ffprobe reports no rate at all.
+        let is_ma = a.codec == "truehd" || a.codec == "dts" && a.profile.as_deref().is_some_and(|p| p.contains("MA"));
         if is_ma && only.is_none_or(|o| o.contains(&i)) {
             if let Some(bps) = measure_audio_bps(ffprobe, &path, a.index, duration).await {
                 a.bit_rate = Some(bps);

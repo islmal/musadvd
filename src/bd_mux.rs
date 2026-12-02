@@ -69,7 +69,10 @@ enum Kind {
     Video { idr: bool },
     /// AC-3 / DTS (core): extended stream 0xFD with the PES extension 0x71.
     CoreAudio,
-    /// DTS-HD extension substream: its own PES after the core's, same PTS, extension 0x72.
+    /// AC-3 core of a TrueHD track: extension 0x76, same PID as the TrueHD.
+    TrueHdCore,
+    /// DTS-HD extension substream (its own PES after the core's, same PTS) or a TrueHD access
+    /// unit: extension 0x72.
     AudioExtension,
     /// LPCM and subtitle segments: private stream 1.
     Private,
@@ -91,6 +94,7 @@ fn pes_bytes(au: &Au) -> Vec<u8> {
     let (sid, ext) = match au.kind {
         Kind::Video { .. } => (0xE0, None),
         Kind::CoreAudio => (0xFD, Some(0x71)),
+        Kind::TrueHdCore => (0xFD, Some(0x76)),
         Kind::AudioExtension => (0xFD, Some(0x72)),
         Kind::Private => (0xBD, None),
     };
@@ -277,8 +281,8 @@ impl<W: Write> Packetizer<W> {
         let spn = self.count();
         // AC-3 and DTS core packets carry transport_priority (as from tsMuxeR): the PS4 feeds its
         // DTS decoder only those, so DTS without it stayed silent; DTS-HD extension, LPCM and
-        // everything else go without.
-        let n = self.pes(au.pid, &pes_bytes(au), au.kind == Kind::CoreAudio);
+        // everything else go without. tsMuxeR marks TrueHD's AC-3 core too.
+        let n = self.pes(au.pid, &pes_bytes(au), matches!(au.kind, Kind::CoreAudio | Kind::TrueHdCore));
         if let Kind::Video { idr: true } = au.kind {
             if self.ep.last().is_none_or(|e| au.pts as u64 > e.pts) {
                 self.ep.push(EpEntry { pts: au.pts as u64, spn, len: (n + 1) * bd_clip::PACKET as u32 });
@@ -864,7 +868,8 @@ struct AudioClock {
     codec: Codec,
     samples: u64,
     info: Option<AudioInfo>,
-    /// LPCM: PCM bytes not yet cut into 5 ms frames, and the header bytes of the stream.
+    /// LPCM: PCM bytes not yet cut into 5 ms frames, and the header bytes of the stream; TrueHD:
+    /// bytes of an access unit split across ffmpeg packets.
     pcm: Vec<u8>,
     header: [u8; 2],
     frames: u64,
@@ -884,6 +889,10 @@ impl AudioClock {
             self.pcm.extend(&pes.payload[4..]);
             return Ok(self.lpcm_frames(pid));
         }
+        if self.codec == Codec::TrueHd {
+            self.pcm.extend(pes.payload);
+            return self.truehd_aus(pid);
+        }
         let (info, frame) = if self.codec == Codec::Ac3 { ac3_info(&pes.payload) } else { dts_info(&pes.payload) }.ok_or_else(bad)?;
         let rate = self.info.get_or_insert(info).rate as u64;
         // DTS(-HD) frames are timed by their core (the substream header lacks its rate fields in most
@@ -902,6 +911,35 @@ impl AudioClock {
         let mut aus = vec![Au { pid, kind: Kind::CoreAudio, pts, dts: pts, dur, payload }];
         aus.extend(ext.map(|payload| Au { pid, kind: Kind::AudioExtension, pts, dts: pts, dur, payload }));
         Ok(aus)
+    }
+
+    /// One PES per TrueHD access unit (as tsMuxeR and pressed discs have it), each 1/1200 s;
+    /// the channel count and descriptor come from the AC-3 core (see [`MuxJob::mux`]).
+    fn truehd_aus(&mut self, pid: u16) -> io::Result<Vec<Au>> {
+        let mut out = Vec::new();
+        while self.pcm.len() >= 2 {
+            let len = ((self.pcm[0] as usize & 0x0F) << 8 | self.pcm[1] as usize) * 2;
+            if len < 4 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("Audio track 0x{pid:x}: invalid TrueHD access unit")));
+            }
+            if self.pcm.len() < len {
+                break;
+            }
+            let payload: Vec<u8> = self.pcm.drain(..len).collect();
+            // Major sync: the sampling rate in the high nibble after it.
+            if self.info.is_none() && payload.get(4..8) == Some(&[0xF8, 0x72, 0x6F, 0xBA]) {
+                let rate = match payload.get(8).map(|b| b >> 4) {
+                    Some(1) => 96_000,
+                    Some(2) => 192_000,
+                    _ => 48_000,
+                };
+                self.info = Some(AudioInfo { channels: 0, rate, descriptor_tail: [0; 4] });
+            }
+            let pts = BASE_PTS + self.frames as i64 * 75;
+            self.frames += 1;
+            out.push(Au { pid, kind: Kind::AudioExtension, pts, dts: pts, dur: 75, payload });
+        }
+        Ok(out)
     }
 
     /// ffmpeg's LPCM frames are 7.5 ms; BD LPCM access units are 5 ms (240 samples at 48 kHz),
@@ -940,7 +978,7 @@ fn audio_stream(pid: u16, codec: Codec, lang: [u8; 3], info: AudioInfo) -> Strea
     };
     let mut es_info = Vec::new();
     match codec {
-        Codec::Ac3 => {
+        Codec::Ac3 | Codec::TrueHd => {
             es_info.extend([0x05, 0x04, b'A', b'C', b'-', b'3', 0x81, 0x04]);
             es_info.extend(info.descriptor_tail);
         }
@@ -1001,7 +1039,8 @@ pub struct SubSpec {
 /// One clip + playlist to write.
 #[derive(Debug, Clone)]
 pub struct MuxJob {
-    /// Encoded title: video first, then the audio tracks in `audio` order.
+    /// Encoded title: video first, then the audio tracks in `audio` order, then the AC-3 core of
+    /// each TrueHD track in track order.
     pub mkv: PathBuf,
     pub video: VideoSpec,
     pub audio: Vec<(Codec, [u8; 3])>,
@@ -1029,7 +1068,7 @@ impl MuxJob {
     /// ffmpeg arguments: stream copy of the title into an MPEG-TS pipe.
     pub fn ffmpeg_args(&self) -> Vec<OsString> {
         let mut a: Vec<OsString> = vec!["-y".into(), "-i".into(), self.mkv.clone().into(), "-map".into(), "0:v:0".into()];
-        for k in 0..self.audio.len() {
+        for k in 0..self.audio.len() + self.truehd_tracks().count() {
             a.extend(["-map".into(), format!("0:a:{k}").into()]);
         }
         a.extend(["-c", "copy"].map(OsString::from));
@@ -1040,6 +1079,11 @@ impl MuxJob {
         }
         a.extend(["-pes_payload_size", "0", "-f", "mpegts", "pipe:1"].map(OsString::from));
         a
+    }
+
+    /// Indices into `audio` of the TrueHD tracks (each with an AC-3 core stream after all tracks).
+    fn truehd_tracks(&self) -> impl Iterator<Item = usize> + '_ {
+        self.audio.iter().enumerate().filter(|(_, (c, _))| *c == Codec::TrueHd).map(|(k, _)| k)
     }
 
     /// Muxes the transport stream `ts` (ffmpeg's output for [`Self::ffmpeg_args`]) and writes the
@@ -1066,7 +1110,9 @@ impl MuxJob {
         let mut reader = TsReader::new(ts);
         let mut video = VideoClock { n: 0, half_n: 0, pts0: None, delay: 0, dur, fps: self.video.fps, vbv: self.video.copy_vbv, sps: None, repair: None };
         let mut audio: Vec<AudioClock> = self.audio.iter().map(|&(codec, _)| AudioClock::new(codec)).collect();
-        let mut queues: Vec<VecDeque<Au>> = (0..1 + audio.len()).map(|_| VecDeque::new()).collect();
+        // TrueHD cores: ffmpeg streams after the tracks, written into their TrueHD track's PID.
+        let mut cores: Vec<(usize, AudioClock)> = self.truehd_tracks().map(|k| (k, AudioClock::new(Codec::Ac3))).collect();
+        let mut queues: Vec<VecDeque<Au>> = (0..1 + audio.len() + cores.len()).map(|_| VecDeque::new()).collect();
         let mut sub_queue: VecDeque<Au> = {
             sub_aus.sort_by_key(|a| (a.dts, a.pid));
             sub_aus.into()
@@ -1082,14 +1128,21 @@ impl MuxJob {
         loop {
             if !ended {
                 match reader.next()? {
-                    Some((idx, pes)) if idx <= audio.len() => {
+                    Some((idx, pes)) if idx < queues.len() => {
                         if idx == 0 {
                             let au = video.au(pes, bd_clip::VIDEO_PID)?;
                             max_idx_pts = max_idx_pts.max(au.pts);
                             last_dts[0] = Some(au.dts);
                             queues[0].push_back(au);
                         } else {
-                            queues[idx].extend(audio[idx - 1].au(pes, bd_clip::AUDIO_PID + idx as u16 - 1)?);
+                            let aus = if idx <= audio.len() {
+                                audio[idx - 1].au(pes, bd_clip::AUDIO_PID + idx as u16 - 1)?
+                            } else {
+                                let (k, core) = &mut cores[idx - 1 - audio.len()];
+                                let aus = core.au(pes, bd_clip::AUDIO_PID + *k as u16)?;
+                                aus.into_iter().map(|a| Au { kind: Kind::TrueHdCore, ..a }).collect()
+                            };
+                            queues[idx].extend(aus);
                             if let Some(a) = queues[idx].back() {
                                 last_dts[idx] = Some(a.dts);
                             }
@@ -1111,7 +1164,11 @@ impl MuxJob {
                     // Stream list (and with it the PMT) is complete once all first frames are in.
                     let mut all = vec![video_stream(&self.video)];
                     for (k, a) in audio.iter().enumerate() {
-                        let info = a.info.ok_or_else(|| bad(format!("Audio track {} is empty", k + 1)))?;
+                        let empty = || bad(format!("Audio track {} is empty", k + 1));
+                        let mut info = a.info.ok_or_else(empty)?;
+                        if let Some((_, core)) = cores.iter().find(|(c, _)| *c == k) {
+                            info = AudioInfo { rate: info.rate, ..core.info.ok_or_else(empty)? };
+                        }
                         all.push(audio_stream(bd_clip::AUDIO_PID + k as u16, a.codec, self.audio[k].1, info));
                     }
                     all.extend(streams.iter().cloned());
@@ -1122,9 +1179,10 @@ impl MuxJob {
                     }
                     packetizer = Some(Packetizer::new(BufWriter::with_capacity(1 << 22, std::fs::File::create(&m2ts)?), streams.clone()));
                 }
-                // Earliest decode time; ties by PID.
-                let heads = queues.iter().enumerate().filter_map(|(i, q)| q.front().map(|a| (a.dts, a.pid, Some(i)))).chain(sub_queue.front().map(|a| (a.dts, a.pid, None)));
-                let Some((_, _, from)) = heads.min_by_key(|&(d, p, _)| (d, p)) else { break };
+                // Earliest decode time; ties by PID, then a TrueHD core before its access units.
+                let key = |a: &Au| (a.dts, a.pid, a.kind == Kind::AudioExtension);
+                let heads = queues.iter().enumerate().filter_map(|(i, q)| q.front().map(|a| (key(a), Some(i)))).chain(sub_queue.front().map(|a| (key(a), None)));
+                let Some((_, from)) = heads.min_by_key(|&(k, _)| k) else { break };
                 let au = match from {
                     Some(i) => queues[i].pop_front(),
                     None => sub_queue.pop_front(),
@@ -1314,13 +1372,14 @@ mod tests {
             let audio = |kind, len| Au { pid: bd_clip::AUDIO_PID, kind, pts: BASE_PTS, dts: BASE_PTS, dur: 960, payload: vec![0x55; len] };
             p.au(&audio(Kind::CoreAudio, 400)).unwrap();
             p.au(&audio(Kind::AudioExtension, 300)).unwrap();
+            p.au(&audio(Kind::TrueHdCore, 400)).unwrap();
             p.au(&Au { pid: bd_clip::AUDIO_PID + 1, kind: Kind::Private, pts: BASE_PTS, dts: BASE_PTS, dur: 450, payload: vec![0x66; 300] }).unwrap();
             p.finish().unwrap();
         }
         // (PID, transport_priority) of every packet, then per PES (the extension starts the second run on 0x1100).
         let flags: Vec<(u16, bool)> = out.chunks(192).map(|p| ((u16::from(p[5] & 0x1F) << 8) | u16::from(p[6]), p[5] & 0x20 != 0)).collect();
         let core: Vec<bool> = flags.iter().filter(|f| f.0 == bd_clip::AUDIO_PID).map(|f| f.1).collect();
-        assert_eq!(core, [true, true, true, false, false], "3 core packets with priority, 2 extension packets without");
+        assert_eq!(core, [true, true, true, false, false, true, true, true], "core packets (also TrueHD's AC-3 core) with priority, extension packets without");
         assert!(flags.iter().filter(|f| f.0 != bd_clip::AUDIO_PID).all(|f| !f.1), "video, LPCM, PSI, PCR and padding without");
     }
 
@@ -1409,6 +1468,22 @@ mod tests {
         assert_eq!((ma_stream.codec.coding_type(), ma_stream.attr, ma_stream.es_info.as_slice()), (0x86, 0x64, &[][..]));
         let hr_stream = audio_stream(bd_clip::AUDIO_PID + 1, Codec::DtsHdHr, *b"deu", AudioInfo { channels: 8, rate: 48_000, descriptor_tail: [0; 4] });
         assert_eq!((hr_stream.codec.coding_type(), hr_stream.attr, hr_stream.es_info.as_slice()), (0x85, 0x61, &[][..]));
+    }
+
+    #[test]
+    fn truehd_access_units_get_one_pes_each() {
+        // A 12-byte unit with a major sync (rate nibble 1 = 96 kHz), then a 4-byte one split across
+        // two ffmpeg packets.
+        let au1 = [0x00, 0x06, 0, 0, 0xF8, 0x72, 0x6F, 0xBA, 0x10, 0, 0, 0];
+        let mut clock = AudioClock::new(Codec::TrueHd);
+        let a = clock.au(Pes { pts: Some(0), dts: None, payload: [&au1[..], &[0x00, 0x02]].concat() }, bd_clip::AUDIO_PID).unwrap();
+        let b = clock.au(Pes { pts: Some(0), dts: None, payload: vec![0xAA, 0xBB] }, bd_clip::AUDIO_PID).unwrap();
+        assert_eq!((a.len(), a[0].payload.as_slice(), a[0].kind, a[0].pts), (1, &au1[..], Kind::AudioExtension, BASE_PTS));
+        assert_eq!((b.len(), b[0].payload.as_slice(), b[0].pts, b[0].dur), (1, &[0x00, 0x02, 0xAA, 0xBB][..], BASE_PTS + 75, 75));
+        assert_eq!(clock.info.map(|i| i.rate), Some(96_000));
+        // The core: extension 0x76 with transport_priority, like tsMuxeR's.
+        let core = Au { pid: bd_clip::AUDIO_PID, kind: Kind::TrueHdCore, pts: BASE_PTS, dts: BASE_PTS, dur: 2880, payload: vec![0; 10] };
+        assert_eq!(pes_bytes(&core)[14..17], [0x01, 0x81, 0x76]);
     }
 
     fn ts_of_aus(aus: &[(i64, Vec<u8>)]) -> Vec<u8> {

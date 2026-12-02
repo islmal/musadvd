@@ -427,6 +427,8 @@ pub enum AudioKind {
     Dts,
     DtsHdHr,
     DtsHdMa,
+    /// Dolby TrueHD (Blu-ray only); the disc track also carries an AC-3 core ([`truehd_core`]).
+    TrueHd,
     Lpcm,
 }
 
@@ -478,7 +480,8 @@ impl AudioOut {
     /// dvdauthor's `<audio format=…>` value.
     pub fn dvdauthor_format(self) -> &'static str {
         match self.kind() {
-            AudioKind::Ac3 => "ac3",
+            // TrueHD never reaches a DVD; its core is AC-3.
+            AudioKind::Ac3 | AudioKind::TrueHd => "ac3",
             AudioKind::Dts | AudioKind::DtsHdHr | AudioKind::DtsHdMa => "dts",
             AudioKind::Lpcm => "pcm",
         }
@@ -537,6 +540,15 @@ const MAX_BD_COPY_DELAY_SECS: f64 = 0.04;
 /// bd_mux counts samples from 0 (rate is left to `-ar`, so 96/192 kHz LPCM stays intact).
 const BD_AUDIO_SYNC: &str = "aresample=async=1:min_hard_comp=0.01:first_pts=0";
 
+/// Bit rate of the AC-3 core every Blu-ray TrueHD track needs (players without TrueHD play it;
+/// tsMuxeR warns that TrueHD without one "will not play").
+pub const TRUEHD_CORE_KBPS: u32 = 640;
+
+/// The AC-3 core of a copied TrueHD track with `ch` channels, encoded from the TrueHD itself.
+pub fn truehd_core(ch: u32) -> AudioOut {
+    AudioOut::Ac3 { kbps: TRUEHD_CORE_KBPS, ch: ch.min(6) }
+}
+
 /// Copy of `a` onto a Blu-ray / AVCHD disc: AC-3, DTS / DTS-HD (HR/MA lossless copy on BD;
 /// AVCHD disallows DTS), or a lossless LPCM repack of PCM/FLAC. `Err` is the English reason it
 /// cannot be copied.
@@ -564,6 +576,18 @@ pub fn bd_audio_copy(a: &AudioStream, target: AudioTarget) -> Result<AudioOut, S
                 Some(k) if k > 640 => Err(format!("AC-3 at {k} kbit/s exceeds 640 kbit/s")),
                 Some(k) => Ok(AudioOut::Copy { kind: AudioKind::Ac3, bsf: None, kbps: k, ch: a.channels }),
             }
+        }
+        "truehd" if avchd => Err("TrueHD cannot be copied to AVCHD".into()),
+        "truehd" => {
+            if ![48_000, 96_000, 192_000].contains(&rate) || a.channels == 0 || a.channels > 8 || (rate == 192_000 && a.channels > 6) {
+                return Err(format!("TrueHD needs 48/96/192 kHz (192 kHz: at most 6 channels) and at most 8 channels (is {rate} Hz, {} ch)", a.channels));
+            }
+            let k = kbps.unwrap_or(4000);
+            if k > 18_000 {
+                return Err(format!("TrueHD at {k} kbit/s exceeds 18000 kbit/s"));
+            }
+            // The rate covers the AC-3 core encoded next to it.
+            Ok(AudioOut::Copy { kind: AudioKind::TrueHd, bsf: None, kbps: k + TRUEHD_CORE_KBPS, ch: a.channels })
         }
         "dts" if avchd => Err("DTS cannot be copied to AVCHD".into()),
         "dts" => {
@@ -1975,12 +1999,22 @@ impl BdEncodeJob<'_> {
         for track in &self.audio {
             a.extend([s("-map"), track.map_or_else(|| "1:a:0".into(), |t| format!("0:{}", t.index)).into()]);
         }
-        for (n, out) in self.audio_outs().into_iter().enumerate() {
+        let outs = self.audio_outs();
+        for (n, out) in outs.iter().enumerate() {
             let filter = match filter_of(&self.audio_filters, n) {
                 Some(f) => format!("{f},{BD_AUDIO_SYNC}"),
                 None => BD_AUDIO_SYNC.to_string(),
             };
-            a.extend(audio_track_args(n, out, Some(&filter)));
+            a.extend(audio_track_args(n, *out, Some(&filter)));
+        }
+        // AC-3 cores of copied TrueHD tracks follow all tracks, in track order (bd_mux pairs them).
+        let mut core = outs.len();
+        for (track, out) in self.audio.iter().zip(&outs) {
+            if let (Some(t), AudioOut::Copy { kind: AudioKind::TrueHd, ch, .. }) = (track, out) {
+                a.extend([s("-map"), format!("0:{}", t.index).into()]);
+                a.extend(audio_track_args(core, truehd_core(*ch), Some(BD_AUDIO_SYNC)));
+                core += 1;
+            }
         }
         // -t cuts every audio track (also copied ones, at packet granularity) at the video length.
         a.extend([s("-t"), format!("{:.3}", self.info.duration_secs).into()]);
@@ -3772,6 +3806,21 @@ mod tests {
         let args = strings(job.encode_args("out.mkv"));
         assert!(args.contains("-c:v copy") && !args.contains("-vf") && !args.contains("-hwaccel"));
         assert!(!job.x264_two_pass());
+    }
+
+    #[test]
+    fn truehd_copy_gets_an_ac3_core_after_all_tracks() {
+        let mut info = bd_info();
+        info.audio[1] = AudioStream { index: info.audio[1].index, ..audio("truehd", 8, None, Some(48_000), None) };
+        let job = bd_job(&info);
+        let outs = job.audio_outs();
+        assert_eq!(outs[1], AudioOut::Copy { kind: AudioKind::TrueHd, bsf: None, kbps: 4000 + TRUEHD_CORE_KBPS, ch: 8 });
+        let args = strings(job.encode_args("out.mkv"));
+        let thd = format!("-map 0:{}", info.audio[1].index);
+        assert_eq!(args.matches(&thd).count(), 2, "TrueHD mapped as itself and as its core: {args}");
+        assert!(args.contains("-c:a:1 copy") && args.contains("-c:a:3 ac3 -ar:a:3 48000 -b:a:3 640k -ac:a:3 6"), "{args}");
+        assert!(bd_audio_copy(&info.audio[1], AudioTarget::Avchd).is_err());
+        assert!(bd_audio_copy(&audio("truehd", 8, None, Some(192_000), None), AudioTarget::Bluray).unwrap_err().contains("192 kHz"));
     }
 
     fn bd_job(info: &MediaInfo) -> BdEncodeJob<'_> {

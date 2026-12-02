@@ -215,6 +215,7 @@ fn audio_choice(out: AudioOut, base: &str, mode: TrackLabelMode) -> AudioChoice 
             musadvd::encoder::AudioKind::Dts
             | musadvd::encoder::AudioKind::DtsHdHr
             | musadvd::encoder::AudioKind::DtsHdMa => "dts",
+            musadvd::encoder::AudioKind::TrueHd => "truehd",
             musadvd::encoder::AudioKind::Lpcm => "lpcm",
         }
         .into(),
