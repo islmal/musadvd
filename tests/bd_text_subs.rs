@@ -83,6 +83,7 @@ fn large_cue_muxes_into_bdmv() {
         still: false,
         bdmv: bdmv.clone(),
         duration_secs: 2.0,
+        popup: None,
     };
     rt.block_on(mux_title(&tools, &job)).unwrap();
 

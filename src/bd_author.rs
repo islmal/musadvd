@@ -121,6 +121,7 @@ impl BdProject {
             still: false,
             bdmv: bdmv.to_path_buf(),
             duration_secs: t.duration_secs,
+            popup: None,
         }
     }
 }
@@ -155,6 +156,7 @@ pub fn menu_job(p: MenuJobParams<'_>) -> MuxJob {
         still: p.still,
         bdmv: p.bdmv.to_path_buf(),
         duration_secs: p.duration_secs,
+        popup: None,
     }
 }
 

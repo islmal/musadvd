@@ -39,7 +39,7 @@ use std::ffi::OsString;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::bd_clip::{self, Clip, Codec, EpEntry, Playlist, Stream};
+use crate::bd_clip::{self, Clip, Codec, EpEntry, Playlist, Stream, SubClip};
 use crate::h264::{self, Hrd, Sps, Vbv};
 use crate::tools::{ToolError, Toolchain};
 
@@ -1135,6 +1135,8 @@ pub struct MuxJob {
     /// `BDMV` folder.
     pub bdmv: PathBuf,
     pub duration_secs: f64,
+    /// Pop-up menu sub-clip ([`mux_popup_subclip`]) the playlist references.
+    pub popup: Option<SubClip>,
 }
 
 /// Creates the folders tsMuxeR created below `BDMV` (and the empty `CERTIFICATE`).
@@ -1292,7 +1294,7 @@ impl MuxJob {
         let frames = ((max_idx_pts - BASE_PTS) as f64 / dur).round() + 1.0;
         let (start, end) = ((BASE_PTS / 2) as u32, ((BASE_PTS as f64 + frames * dur) as i64 / 2) as u32);
         let clip = Clip { streams, packets, start, end, ep };
-        let list = Playlist { clip: n, start, end, marks: &self.chapters, still: self.still, streams: &clip.streams };
+        let list = Playlist { clip: n, start, end, marks: &self.chapters, still: self.still, streams: &clip.streams, popup: self.popup };
         let (clpi, mpls) = (bd_clip::clpi(&clip), bd_clip::mpls(&list));
         for dir in [self.bdmv.clone(), self.bdmv.join("BACKUP")] {
             std::fs::create_dir_all(dir.join("CLIPINF"))?;
@@ -1302,6 +1304,32 @@ impl MuxJob {
         }
         Ok(MuxSummary { packets, pictures: video.n as u64, idr: clip.ep.len(), tstd })
     }
+}
+
+/// Writes a preloaded pop-up menu (`sup`: one epoch-start display set of [`crate::igs::build_sup`]) as
+/// IG-only sub-clip `number` (`.m2ts` + `.clpi`, no playlist of its own): the player reads it whole
+/// before the title's PlayItem starts (SubPath type 3, [`bd_clip::mpls`]). The TS carries PAT / PMT
+/// / SIT and the PCR like a title clip, so the same packetiser writes it.
+pub fn mux_popup_subclip(sup: &[u8], number: usize, bdmv: &Path) -> io::Result<SubClip> {
+    let streams = vec![Stream { pid: bd_clip::IG_PID, codec: Codec::Ig, lang: *b"und", attr: 0, es_info: Vec::new() }];
+    let aus = sup_aus(sup, bd_clip::IG_PID)?;
+    let m2ts = bdmv.join(format!("STREAM/{number:05}.m2ts"));
+    std::fs::create_dir_all(bdmv.join("STREAM"))?;
+    let mut p = Packetizer::new(BufWriter::new(std::fs::File::create(&m2ts)?), streams.clone(), DEFAULT_CPB_BITS);
+    for au in &aus {
+        p.au(au)?;
+    }
+    let (packets, _, _) = p.finish()?;
+    // shortcut: the presentation span is the display set's PTS (start) plus one second, an arbitrary
+    // non-empty IN/OUT for the SubPlayItem; nothing in the sub-clip is presented over time.
+    let start = (aus.iter().map(|a| a.pts).min().unwrap_or(BASE_PTS) / 2) as u32;
+    let sub = SubClip { clip: number, start, end: start + 45_000 };
+    let clpi = bd_clip::clpi(&Clip { streams, packets, start: sub.start, end: sub.end, ep: Vec::new() });
+    for dir in [bdmv.to_path_buf(), bdmv.join("BACKUP")] {
+        std::fs::create_dir_all(dir.join("CLIPINF"))?;
+        std::fs::write(dir.join(format!("CLIPINF/{number:05}.clpi")), &clpi)?;
+    }
+    Ok(sub)
 }
 
 fn video_stream(v: &VideoSpec) -> Stream {
@@ -1748,6 +1776,7 @@ mod tests {
             still: false,
             bdmv: dir.join("BDMV"),
             duration_secs: 30.0,
+            popup: None,
         };
         let mut probe = Probe { ts: &ts, m2ts: dir.join("BDMV/STREAM/00000.m2ts"), size_near_end: None };
         let summary = job.mux(&mut probe).unwrap();
@@ -1876,72 +1905,97 @@ mod tests {
     }
 
     #[test]
-    fn title_clip_carries_the_popup_ig_stream() {
+    fn popup_is_a_preloaded_ig_subclip() {
         use crate::igs::{self, IgButton, IgMenu, IgObject};
-        let sps = interlaced_sps_nal();
-        // 4 s of 25i video, no audio, and a pop-up with two 300x60 buttons (3 states each).
-        let ts: Vec<u8> = (0..200).flat_map(|i| ts_of_aus(&[(i * 1800, field_au((i % 50 == 0).then_some(&sps), i % 50 == 0, 3000))])).collect();
+        let dir = std::env::temp_dir().join(format!("bdmux-popup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bdmv = dir.join("BDMV");
+        // A pop-up with two 300x60 buttons (3 states each) as sub-clip 7.
         let button = |id: u16, y: u16| IgButton { id, x: 100, y, up: 1, down: 2, left: id, right: id, normal: 3 * (id - 1), selected: 3 * id - 2, activated: 3 * id - 1, auto_action: false, commands: vec![crate::hdmv::link_mk(id as u32 - 1)] };
         let objects = (0..6).map(|id| IgObject { id, width: 300, height: 60, rle: igs::rle_encode(&[1 + id as u8 % 3; 18_000], 300, 60) }).collect();
         let ig = IgMenu { width: 1920, height: 1080, frame_rate_code: 6, ui_model: 1, default_selected: Some(1), palette: vec![[16, 128, 128, 0]; 256], buttons: vec![button(1, 800), button(2, 870)], objects, pts: 0 };
-        let dir = std::env::temp_dir().join(format!("bdmux-popup-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let sup = dir.join("popup.sup");
-        std::fs::write(&sup, igs::build_timed_sup(&ig, &[1, 2 * 90_000])).unwrap();
-        let job = MuxJob {
-            mkv: PathBuf::new(),
-            video: VideoSpec { fps: (25, 1), width: 1920, interlaced: true, copy_vbv: None },
-            audio: Vec::new(),
-            subs: vec![SubSpec { sup, lang: *b"und", ig: true }],
-            chapters: vec![0.0, 1.0],
-            number: 3,
-            still: false,
-            bdmv: dir.join("BDMV"),
-            duration_secs: 4.0,
-        };
-        let summary = job.mux(ts.as_slice()).unwrap();
-        assert_eq!(summary.tstd, TStdStats::default());
-        let m2ts = std::fs::read(dir.join("BDMV/STREAM/00003.m2ts")).unwrap();
-        let clpi = std::fs::read(dir.join("BDMV/CLIPINF/00003.clpi")).unwrap();
-        let mpls = std::fs::read(dir.join("BDMV/PLAYLIST/00003.mpls")).unwrap();
+        let sub = mux_popup_subclip(&igs::build_sup(&ig), 7, &bdmv).unwrap();
+        assert_eq!(sub, SubClip { clip: 7, start: (BASE_PTS / 2) as u32, end: (BASE_PTS / 2) as u32 + 45_000 });
+
+        // Sub-clip m2ts: whole 6144-byte units, PMT with the IG PID (0x91), one display set of
+        // ICS (preloaded pop-up: IC byte 0 = 0xC0), PDS, 6 ODS, END.
+        let m2ts = std::fs::read(bdmv.join("STREAM/00007.m2ts")).unwrap();
+        assert_eq!(m2ts.len() % 6144, 0);
         let ig_pid = bd_clip::IG_PID.to_be_bytes();
-
-        // PMT: stream_type 0x91 on PID 0x1400; CLPI: the PID with IG coding info; STN: one video,
-        // no audio / PG, one IG entry, and its stream entry.
-        let pmt = m2ts.chunks(192).find(|p| (p[5] as u16 & 0x1F) << 8 | p[6] as u16 == bd_clip::PMT_PID).unwrap();
+        let pid = |p: &[u8]| (p[5] as u16 & 0x1F) << 8 | p[6] as u16;
+        let pmt = m2ts.chunks(192).find(|p| pid(p) == bd_clip::PMT_PID).unwrap();
         assert!(pmt.windows(3).any(|w| w == [0x91, 0xE0 | ig_pid[0], ig_pid[1]]));
-        assert!(clpi.windows(4).any(|w| w == [ig_pid[0], ig_pid[1], 0x15, 0x91]));
-        assert!(mpls.windows(8).any(|w| w == [1, 0, 0, 1, 0, 0, 0, 0]));
-        assert!(mpls.windows(4).any(|w| w == [9, 1, ig_pid[0], ig_pid[1]]));
-
-        // IG PES stamps: (PTS, DTS) of every segment in file order.
-        let stamp = |b: &[u8]| ((b[0] as i64 >> 1 & 7) << 30) | (b[1] as i64) << 22 | (b[2] as i64 >> 1) << 15 | (b[3] as i64) << 7 | b[4] as i64 >> 1;
-        let pes: Vec<(i64, i64, u8)> = m2ts
+        assert!(m2ts.chunks(192).all(|p| [0, bd_clip::PMT_PID, bd_clip::PCR_PID, 0x1F, 0x1FFF, bd_clip::IG_PID].contains(&pid(p))));
+        let types: Vec<u8> = m2ts
             .chunks(192)
             .map(|p| &p[4..])
             .filter(|t| t[1] & 0x40 != 0 && (t[1] as u16 & 0x1F) << 8 | t[2] as u16 == bd_clip::IG_PID)
             .map(|t| {
                 let pes = &t[if t[3] & 0x20 != 0 { 5 + t[4] as usize } else { 4 }..];
-                let pts = stamp(&pes[9..]);
-                (pts, if pes[7] & 0x40 != 0 { stamp(&pes[14..]) } else { pts }, pes[9 + pes[8] as usize])
+                let seg = &pes[9 + pes[8] as usize..];
+                if seg[0] == 0x18 {
+                    assert_eq!((seg[3 + 7], seg[3 + 12]), (0x80, 0xC0), "epoch start, stream_model 1 / ui_model 1");
+                }
+                seg[0]
             })
             .collect();
-        // Two display sets of ICS, PDS, 6 ODS, END; decode times never fall.
-        assert_eq!(pes.len(), 2 * 9);
-        assert_eq!(pes.iter().map(|p| p.2).take(9).collect::<Vec<_>>(), [0x18, 0x14, 0x15, 0x15, 0x15, 0x15, 0x15, 0x15, 0x80]);
-        assert!(pes.windows(2).all(|w| w[1].1 >= w[0].1));
-        // The epoch starts with the first picture and the pop-up is usable 0.2 s later; every
-        // segment is decoded (DTS) before the composition is valid (ICS PTS).
-        let ics = pes[0];
-        assert_eq!(ics.1, BASE_PTS + 1);
-        assert!(ics.0 > BASE_PTS && ics.0 < BASE_PTS + 18_000, "{}", ics.0 - BASE_PTS);
-        assert!(pes[1..9].iter().all(|p| p.1 >= ics.1 && p.0 <= ics.0));
-        // Every IG packet of the first set arrives before the first picture is shown, and in its
-        // buffer before its DTS (guard included).
-        let line = timeline(&m2ts);
-        let first_set: Vec<_> = line.iter().filter(|l| l.1 == bd_clip::IG_PID && l.2.is_some_and(|d| d < BASE_PTS + 90_000)).collect();
-        assert!(!first_set.is_empty() && first_set.iter().all(|l| l.0 < BASE_PTS * 300 && l.0 <= l.2.unwrap() * 300 - DTS_GUARD));
+        assert_eq!(types, [0x18, 0x14, 0x15, 0x15, 0x15, 0x15, 0x15, 0x15, 0x80]);
+
+        // Sub-clip CLPI: application_type 5, the IG stream in the program info, CPI length 0.
+        let clpi = std::fs::read(bdmv.join("CLIPINF/00007.clpi")).unwrap();
+        assert_eq!(std::fs::read(bdmv.join("BACKUP/CLIPINF/00007.clpi")).unwrap(), clpi);
+        assert_eq!(&clpi[46..48], &[1, 5]);
+        assert!(clpi.windows(4).any(|w| w == [ig_pid[0], ig_pid[1], 0x15, 0x91]));
+        let at = |k: usize| u32::from_be_bytes(clpi[8 + 4 * k..12 + 4 * k].try_into().unwrap()) as usize;
+        assert_eq!(&clpi[at(2)..at(2) + 4], &[0; 4], "CPI");
+        assert!(!bdmv.join("PLAYLIST/00007.mpls").exists());
+
+        // Title playlist referencing it: STN IG count 1 with a type-2 entry, one SubPath of type 3.
+        let streams = [Stream { pid: bd_clip::VIDEO_PID, codec: Codec::H264, lang: *b"und", attr: 0x61, es_info: vec![] }];
+        let mpls = bd_clip::mpls(&Playlist { clip: 2, start: 27_000_000, end: 27_090_090, marks: &[0.0], still: false, streams: &streams, popup: Some(sub) });
+        assert!(mpls.windows(8).any(|w| w == [1, 0, 0, 1, 0, 0, 0, 0]));
+        let entry = [&[9, 2, 0, 0][..], &ig_pid, &[0; 4], &[5, 0x91, b'u', b'n', b'd', 0]].concat();
+        assert!(mpls.windows(entry.len()).any(|w| w == entry));
+        let list = u32::from_be_bytes(mpls[8..12].try_into().unwrap()) as usize;
+        assert_eq!(&mpls[list + 4..list + 10], &[0, 0, 0, 1, 0, 1], "one PlayItem, one SubPath");
+        let item_len = u16::from_be_bytes([mpls[list + 10], mpls[list + 11]]) as usize;
+        let sp = &mpls[list + 12 + item_len..];
+        assert_eq!(u32::from_be_bytes(sp[..4].try_into().unwrap()), 36);
+        assert_eq!(&sp[4..10], &[0, 3, 0, 0, 0, 1], "type 3, not repeated, one SubPlayItem");
+        let mut spi = vec![0, 28];
+        spi.extend(b"00007M2TS");
+        spi.extend([0, 0, 0, 2, 0]);
+        spi.extend(sub.start.to_be_bytes());
+        spi.extend(sub.end.to_be_bytes());
+        spi.extend([0, 0]);
+        spi.extend(27_000_000u32.to_be_bytes());
+        assert_eq!(&sp[10..40], &spi[..]);
+        // The PlayList block ends right after the SubPath.
+        assert_eq!(u32::from_be_bytes(mpls[list..list + 4].try_into().unwrap()) as usize, 6 + 2 + item_len + 40);
+
+        // A title muxed with the pop-up: no IG in its own clip, the SubPath in its playlist.
+        let sps = interlaced_sps_nal();
+        let ts: Vec<u8> = (0..100).flat_map(|i| ts_of_aus(&[(i * 1800, field_au((i % 50 == 0).then_some(&sps), i % 50 == 0, 3000))])).collect();
+        let job = MuxJob {
+            mkv: PathBuf::new(),
+            video: VideoSpec { fps: (25, 1), width: 1920, interlaced: true, copy_vbv: None },
+            audio: Vec::new(),
+            subs: Vec::new(),
+            chapters: vec![0.0],
+            number: 2,
+            still: false,
+            bdmv: bdmv.clone(),
+            duration_secs: 2.0,
+            popup: Some(sub),
+        };
+        job.mux(ts.as_slice()).unwrap();
+        let title = std::fs::read(bdmv.join("STREAM/00002.m2ts")).unwrap();
+        assert!(title.chunks(192).all(|p| pid(p) != bd_clip::IG_PID));
+        assert!(!title.chunks(192).filter(|p| pid(p) == bd_clip::PMT_PID).any(|p| p.windows(3).any(|w| w == [0x91, 0xE0 | ig_pid[0], ig_pid[1]])));
+        let title_clpi = std::fs::read(bdmv.join("CLIPINF/00002.clpi")).unwrap();
+        assert!(!title_clpi.windows(4).any(|w| w == [ig_pid[0], ig_pid[1], 0x15, 0x91]) && title_clpi[47] == 1);
+        let title_mpls = std::fs::read(bdmv.join("PLAYLIST/00002.mpls")).unwrap();
+        assert!(title_mpls.windows(entry.len()).any(|w| w == entry) && title_mpls.windows(spi.len()).any(|w| w == spi));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

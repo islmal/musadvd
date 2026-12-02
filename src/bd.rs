@@ -1352,9 +1352,10 @@ pub async fn build_bd(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send)) 
             let (audio, subs) = (t.audio_labels(&layout), t.subtitle_labels());
             let spec = bd_menu::PopupSpec { frame: MenuFrame::square(w, h), rate: t.rate, chapters, audio: &audio, subs: &subs, off: &off_label };
             if let Some(ig) = bd_menu::popup_menu(menu_look, &spec) {
-                let sup = work.join(format!("{}_popup.sup", t.stem));
-                std::fs::write(&sup, crate::igs::build_timed_sup(&ig, &bd_menu::popup_starts(&job.chapters, job.duration_secs))).at(&sup)?;
-                job.subs.push(crate::bd_mux::SubSpec { sup, lang: *b"und", ig: true });
+                // Sub-clips follow all title clips (no playlist of their own).
+                let number = menu_count + titles.len() + i;
+                let sub = crate::bd_mux::mux_popup_subclip(&crate::igs::build_sup(&ig), number, &bdmv_dir).at(&bdmv_dir)?;
+                job.popup = Some(sub);
             }
         }
         mux_log.push_str(&cancellable(cancel, crate::bd_mux::mux_title(&tools, &job)).await?);

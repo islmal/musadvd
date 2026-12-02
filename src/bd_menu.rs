@@ -7,8 +7,10 @@
 //! Registers: `GPR1` chapter mark the next title object starts at, `GPR2` play-all flag,
 //! `GPR6` scratch; with intros also `GPR3` entry (0 fresh, 1 paged: skip the intro), `GPR4`/`GPR5`
 //! kind and index of the dispatcher's target, `GPR7` current page (hook for outros).
-//! Only HDMV (no BD-J). Every title clip of a Blu-ray menu disc also carries a pop-up IG menu
+//! Only HDMV (no BD-J). Every title of a Blu-ray menu disc also gets a pop-up IG menu
 //! ([`popup_menu`]): chapters (LinkMK) and audio / subtitle tracks (SetStream, `GPR6` as scratch).
+//! It is preloaded: its own IG-only sub-clip after the title clips, referenced by a SubPath of type
+//! 3 in the title's playlist (see `bd_mux::mux_popup_subclip`).
 
 use std::path::{Path, PathBuf};
 
@@ -1100,8 +1102,6 @@ pub struct PopupSpec<'a> {
 /// Rows of one column of the pop-up; chapter numbers fill up to [`POPUP_CHAPTER_COLS`] columns.
 const POPUP_ROWS: usize = 8;
 const POPUP_CHAPTER_COLS: usize = 5;
-/// Display sets of the pop-up are repeated at least this often (seconds), see [`popup_starts`].
-pub const POPUP_REPEAT_SECS: f64 = 30.0;
 
 /// The pop-up IG menu of a title (`ui_model` 1, opened with the remote's pop-up key): chapter
 /// numbers (LinkMK), audio tracks and subtitles incl. "off" (SetStream), as columns of buttons in
@@ -1263,29 +1263,6 @@ pub fn popup_menu(layout: &CustomLayout, p: &PopupSpec<'_>) -> Option<IgMenu> {
         objects,
         pts: 0,
     })
-}
-
-/// Display-set starts of a title's pop-up (90 kHz from the clip start, for
-/// [`igs::build_timed_sup`]): the title start, 1 s after every chapter mark and then at least every
-/// [`POPUP_REPEAT_SECS`]. A player that jumps (LinkMK, chapter skip, time search) restarts its IG
-/// decoder empty and only gets the menu back from the next set; one stamped at the mark itself
-/// would arrive (DTS - mux lead) before the mark's IDR, where playback resumes.
-pub fn popup_starts(marks: &[f64], duration_secs: f64) -> Vec<u32> {
-    let mut points: Vec<f64> = marks.iter().filter(|&&m| m > 0.0).map(|m| m + 1.0).chain([duration_secs]).collect();
-    points.sort_by(f64::total_cmp);
-    let mut out = vec![0.0f64];
-    for p in points {
-        while p - out[out.len() - 1] > POPUP_REPEAT_SECS {
-            let next = out[out.len() - 1] + POPUP_REPEAT_SECS;
-            out.push(next);
-        }
-        out.push(p);
-    }
-    // The last set must be complete well before the clip ends (this also drops the end itself).
-    out.retain(|&t| t == 0.0 || t < duration_secs - 2.0);
-    out.dedup_by(|b, a| *b - *a < 1.0);
-    // Tick 1, not 0: a `.sup` DTS of 0 means "none".
-    out.into_iter().map(|t| ((t * 90_000.0) as u32).max(1)).collect()
 }
 
 #[cfg(test)]
@@ -2194,18 +2171,10 @@ mod tests {
         let px = crate::subpic::decode_pgs_rle(&ig.objects[0].rle, ig.objects[0].width as u32, ig.objects[0].height as u32);
         assert!(px.contains(&1) && px.iter().any(|&p| p > 1) && px.iter().all(|&p| (1..=9).contains(&p)));
         // The set fits the 1 MiB IG buffer with room to spare.
-        let sup = igs::build_timed_sup(&ig, &[1]);
+        let sup = igs::build_sup(&ig);
         assert!(sup.len() < 256 * 1024, "{} bytes", sup.len());
         println!("pop-up display set: {} bytes", sup.len());
         // Many chapters are capped at one page.
         assert_eq!(popup(99, &["a"], &[]).unwrap().buttons.len(), POPUP_CHAPTER_COLS * POPUP_ROWS);
-    }
-
-    #[test]
-    fn popup_sets_repeat_after_marks_and_every_30_s() {
-        let s = |t: f64| (t * 90_000.0) as u32;
-        assert_eq!(popup_starts(&[0.0, 10.0, 100.0], 125.0), vec![1, s(11.0), s(41.0), s(71.0), s(101.0)]);
-        // Marks too close to the end or to each other add nothing.
-        assert_eq!(popup_starts(&[0.0, 5.0, 5.5, 19.5], 20.0), vec![1, s(6.0)]);
     }
 }

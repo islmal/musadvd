@@ -808,7 +808,8 @@ mod menus {
                 }
             }
         }
-        assert!(!bd.join("BDMV/STREAM/00005.m2ts").exists());
+        // Clips from 5 on are pop-up IG sub-clips: no playlist of their own.
+        assert!(!bd.join("BDMV/PLAYLIST/00005.mpls").exists());
 
         // Menus: 720p H.264 + AC-3 + an IG stream (PID 0x1400; ICS = 0x18, PDS 0x14, ODS 0x15).
         for n in 0..3 {

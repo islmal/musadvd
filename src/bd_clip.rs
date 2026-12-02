@@ -218,13 +218,16 @@ fn ep_map(v: &mut Vec<u8>, c: &Clip) {
     }
 }
 
-/// The `.clpi` file.
+/// The `.clpi` file. A clip without video is a pop-up's IG sub-clip.
 pub fn clpi(c: &Clip) -> Vec<u8> {
+    let sub_ts = !c.streams.iter().any(|s| s.codec == Codec::H264);
     let mut v = b"HDMV0200".to_vec();
     v.extend([0u8; 32]);
     block32(&mut v, |v| {
         be16(v, 0);
-        v.extend([1, 1]); // clip_stream_type AV stream, application_type main TS
+        // clip_stream_type 1 (AV stream); application_type 1 main TS of a movie, 5 sub-TS of an
+        // Interactive Graphics presentation menu (BD-ROM part 3 / libbluray `clpi_parse.c`).
+        v.extend([1, if sub_ts { 5 } else { 1 }]);
         be32(v, 0); // reserved, is_ATC_delta = 0
         be32(v, RECORDING_RATE);
         be32(v, c.packets);
@@ -260,10 +263,15 @@ pub fn clpi(c: &Clip) -> Vec<u8> {
     });
     pad4(&mut v);
     let cpi = v.len();
-    block32(&mut v, |v| {
-        be16(v, 1); // CPI_type
-        ep_map(v, c);
-    });
+    // An IG sub-TS has no CPI (length 0): no video to enter at, it is read whole before playback.
+    if sub_ts {
+        be32(&mut v, 0);
+    } else {
+        block32(&mut v, |v| {
+            be16(v, 1); // CPI_type
+            ep_map(v, c);
+        });
+    }
     pad4(&mut v);
     let mark = v.len();
     be32(&mut v, 0);
@@ -287,6 +295,16 @@ pub struct Playlist<'a> {
     /// The item waits forever at its end (menus).
     pub still: bool,
     pub streams: &'a [Stream],
+    /// Preloaded pop-up menu: an IG-only sub-clip played along as SubPath type 3.
+    pub popup: Option<SubClip>,
+}
+
+/// An IG sub-clip (`NNNNN.m2ts`, IG stream on [`IG_PID`]) and its presentation start / end (45 kHz).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubClip {
+    pub clip: usize,
+    pub start: u32,
+    pub end: u32,
 }
 
 fn stream_entry(v: &mut Vec<u8>, s: &Stream) {
@@ -325,8 +343,8 @@ pub fn mpls(p: &Playlist) -> Vec<u8> {
     let list = v.len();
     block32(&mut v, |v| {
         be16(v, 0);
-        be16(v, 1);
-        be16(v, 0);
+        be16(v, 1); // PlayItems
+        be16(v, p.popup.is_some() as u16); // SubPaths
         let at = v.len();
         be16(v, 0);
         v.extend(format!("{:05}M2TS", p.clip).bytes());
@@ -345,7 +363,7 @@ pub fn mpls(p: &Playlist) -> Vec<u8> {
         be16(v, 0);
         let count = |c: Codec| p.streams.iter().filter(|s| s.codec == c).count() as u8;
         let audio = p.streams.iter().filter(|s| s.codec.is_audio()).count() as u8;
-        v.extend([count(Codec::H264), audio, count(Codec::Pgs), count(Codec::Ig), 0, 0, 0, 0]);
+        v.extend([count(Codec::H264), audio, count(Codec::Pgs), count(Codec::Ig) + p.popup.is_some() as u8, 0, 0, 0, 0]);
         v.extend([0u8; 4]);
         let picks: [&dyn Fn(&Stream) -> bool; 4] =
             [&|s| s.codec == Codec::H264, &|s| s.codec.is_audio(), &|s| s.codec == Codec::Pgs, &|s| s.codec == Codec::Ig];
@@ -354,10 +372,36 @@ pub fn mpls(p: &Playlist) -> Vec<u8> {
                 stream_entry(v, s);
             }
         }
+        if p.popup.is_some() {
+            // stream_entry type 2 (in a SubPath): ref_to_SubPath_id 0, ref_to_subClip_entry_id 0,
+            // PID, 4 reserved bytes; then the IG attributes as for a main-clip entry.
+            v.extend([9, 2, 0, 0]);
+            be16(v, IG_PID);
+            v.extend([0u8; 4]);
+            v.extend([5, Codec::Ig.coding_type(), b'u', b'n', b'd', 0]);
+        }
         let len = v.len() - stn - 2;
         v[stn..stn + 2].copy_from_slice(&(len as u16).to_be_bytes());
         let len = v.len() - at - 2;
         v[at..at + 2].copy_from_slice(&(len as u16).to_be_bytes());
+        if let Some(sc) = p.popup {
+            // SubPath: reserved, SubPath_type 3 (IG presentation menu), 15 reserved bits +
+            // is_repeat_SubPath 0, reserved, one SubPlayItem (libbluray `_parse_subpath`).
+            block32(v, |v| {
+                v.extend([0, 3, 0, 0, 0, 1]);
+                let at = v.len();
+                be16(v, 0);
+                v.extend(format!("{:05}M2TS", sc.clip).bytes());
+                be32(v, 1 << 1); // 27 reserved bits, connection_condition 1, is_multi_Clip_entries 0
+                v.push(0); // ref_to_STC_id
+                be32(v, sc.start);
+                be32(v, sc.end);
+                be16(v, 0); // sync_PlayItem_id
+                be32(v, p.start); // sync_start_PTS_of_PlayItem
+                let len = v.len() - at - 2;
+                v[at..at + 2].copy_from_slice(&(len as u16).to_be_bytes());
+            });
+        }
     });
     pad2(&mut v);
     let marks = v.len();
@@ -405,7 +449,7 @@ mod tests {
     #[test]
     fn playlist_matches_tsmuxer() {
         let streams = [video(), audio()];
-        let p = Playlist { clip: 0, start: 27_000_000, end: 27_090_090, marks: &[0.0, 1.0], still: false, streams: &streams };
+        let p = Playlist { clip: 0, start: 27_000_000, end: 27_090_090, marks: &[0.0, 1.0], still: false, streams: &streams, popup: None };
         let want = unhex(MPLS);
         let got = mpls(&p);
         assert_eq!(got.len(), want.len());
@@ -439,7 +483,7 @@ mod tests {
             Stream { pid: AUDIO_PID, codec: Codec::Ac3, lang: *b"eng", attr: 0x31, es_info: vec![] },
             Stream { pid: IG_PID, codec: Codec::Ig, lang: *b"eng", attr: 0, es_info: vec![] },
         ];
-        let p = Playlist { clip: 0, start: 27_000_000, end: 27_090_090, marks: &[], still: true, streams: &streams };
+        let p = Playlist { clip: 0, start: 27_000_000, end: 27_090_090, marks: &[], still: true, streams: &streams, popup: None };
         let want = unhex("4d504c53303230300000003a000000a60000000000000000000000000000000000000000000000000000000e000100000000000000000000400000000068000000010000006030303030304d325453000100019bfcc0019d5caa000000000000000000020000003e000001010001000000000000000009011011000000000000051b5100000009011100000000000000058131656e67090114000000000000000591656e670000000010000100010000019bfcc0ffff00000000");
         assert_eq!(hex(&mpls(&p)), hex(&want));
     }
@@ -447,7 +491,7 @@ mod tests {
     #[test]
     fn chapters_beyond_end_keep_one_entry_mark() {
         let streams = [video()];
-        let p = Playlist { clip: 0, start: 27_000_000, end: 27_090_090, marks: &[100.0, 200.0], still: false, streams: &streams };
+        let p = Playlist { clip: 0, start: 27_000_000, end: 27_090_090, marks: &[100.0, 200.0], still: false, streams: &streams, popup: None };
         let v = mpls(&p);
         let n = v.len();
         assert_eq!(u16::from_be_bytes([v[n - 16], v[n - 15]]), 1, "mark count");
@@ -473,7 +517,7 @@ mod tests {
             Stream { pid: AUDIO_PID, codec: Codec::DtsHdMa, lang: *b"eng", attr: 0x64, es_info: vec![] },
             Stream { pid: AUDIO_PID + 1, codec: Codec::DtsHdHr, lang: *b"deu", attr: 0x61, es_info: vec![] },
         ];
-        let p = Playlist { clip: 0, start: 27_000_000, end: 27_090_090, marks: &[0.0], still: false, streams: &streams };
+        let p = Playlist { clip: 0, start: 27_000_000, end: 27_090_090, marks: &[0.0], still: false, streams: &streams, popup: None };
         let m = mpls(&p);
         // STN audio count = 2, and stream_entry coding bytes 0x86 (attr 0x64, "eng") and 0x85 (attr 0x61, "deu") appear.
         assert!(m.windows(5).any(|w| w == [0x86, 0x64, b'e', b'n', b'g']));

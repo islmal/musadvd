@@ -99,6 +99,7 @@ fn job(c: &Case, dir: &Path) -> MuxJob {
         still: false,
         bdmv,
         duration_secs: 2.0,
+        popup: None,
     }
 }
 
