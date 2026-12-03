@@ -169,6 +169,16 @@ fn layer_break_padding_keeps_disc_consistent() {
     let cells = cell_starts(&disc.image).unwrap();
     assert!(cells.iter().any(|c| c.lba == lb.l0_sectors), "break at a cell start: {lb:?}");
     check_lbas_planned(&disc.image);
+    // No cell at the break may stay seamless, in the VTS IFO and its BUP alike. (Whether the
+    // synthetic disc ever marks the break cell seamless is not asserted: then this is vacuous.)
+    for f in &disc.image.files {
+        if f.name.starts_with("VTS_") && (f.name.ends_with("_0.IFO") || f.name.ends_with("_0.BUP")) && !f.is_duplicate() {
+            let mut d = f.data.clone().unwrap_or_else(|| std::fs::read(&f.source).unwrap());
+            let ifo = disc.image.file(&f.name.replace(".BUP", ".IFO")).unwrap();
+            let rel = lb.l0_sectors - ifo.lba;
+            assert_eq!(musadvd::burner::layerbreak::clear_seamless_at(&mut d, rel).unwrap(), 0, "{} still seamless at the break", f.name);
+        }
+    }
 
     // Forced padding in front of titleset 2 (+ patched TT_SRPT): the image stays consistent.
     let pad = 5;

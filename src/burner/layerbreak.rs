@@ -138,6 +138,86 @@ pub fn cell_starts(plan: &ImagePlan) -> Result<Vec<CellStart>, ImageError> {
     Ok(out)
 }
 
+/// Clears the seamless flag (0x08 of cell playback byte 0) of every title-domain cell that starts
+/// at `rel_sector` (relative to the IFO's image position), so the layer switch never happens
+/// inside a seamless cell. The STC-discontinuity bit stays. Returns the number of changed entries.
+pub fn clear_seamless_at(vts_ifo: &mut [u8], rel_sector: u32) -> Result<usize, ImageError> {
+    let bad = || ImageError::NotDvdVideo("VTS IFO is corrupt".into());
+    if !vts_ifo.starts_with(b"DVDVIDEO-VTS") {
+        return Err(bad());
+    }
+    let sec = SECTOR as usize;
+    let tt_vobs = be32(vts_ifo, 0xC4).ok_or_else(bad)?;
+    let pgcit = be32(vts_ifo, 0xCC).ok_or_else(bad)? as usize;
+    let c_adt = be32(vts_ifo, 0xE0).ok_or_else(bad)? as usize;
+    if tt_vobs == 0 || pgcit == 0 || c_adt == 0 {
+        return Ok(0);
+    }
+    // (vob_id, cell_id) of the cells starting at the break.
+    let mut at_break = Vec::new();
+    let last_byte = be32(vts_ifo, c_adt * sec + 4).ok_or_else(bad)? as usize;
+    for i in 0..(last_byte + 1).saturating_sub(8) / 12 {
+        let e = c_adt * sec + 8 + 12 * i;
+        if be32(vts_ifo, e + 4).ok_or_else(bad)?.checked_add(tt_vobs) == Some(rel_sector) {
+            at_break.push((be16(vts_ifo, e).ok_or_else(bad)?, *vts_ifo.get(e + 2).ok_or_else(bad)?));
+        }
+    }
+    if at_break.is_empty() {
+        return Ok(0);
+    }
+    let base = pgcit * sec;
+    let mut changed = 0;
+    for i in 0..be16(vts_ifo, base).ok_or_else(bad)? as usize {
+        let pgc = base + be32(vts_ifo, base + 8 + 8 * i + 4).ok_or_else(bad)? as usize;
+        let cells = *vts_ifo.get(pgc + 3).ok_or_else(bad)? as usize;
+        let playback = be16(vts_ifo, pgc + 0xE8).ok_or_else(bad)? as usize;
+        let position = be16(vts_ifo, pgc + 0xEA).ok_or_else(bad)? as usize;
+        if cells == 0 || playback == 0 || position == 0 {
+            continue;
+        }
+        for j in 0..cells {
+            let p = pgc + position + 4 * j;
+            let id = (be16(vts_ifo, p).ok_or_else(bad)?, *vts_ifo.get(p + 3).ok_or_else(bad)?);
+            if at_break.contains(&id) {
+                let flags = vts_ifo.get_mut(pgc + playback + 24 * j).ok_or_else(bad)?;
+                if *flags & 0x08 != 0 {
+                    *flags &= !0x08;
+                    changed += 1;
+                }
+            }
+        }
+    }
+    Ok(changed)
+}
+
+/// Applies [`clear_seamless_at`] to the final image: the VTS IFO and BUP of every titleset get the
+/// same patched bytes (kept in memory like the VIDEO_TS.IFO patch). `l0` is the break sector.
+pub fn clear_seamless_at_break(plan: &mut ImagePlan, l0: u32) -> Result<(), ImageError> {
+    for idx in 0..plan.files.len() {
+        let f = &plan.files[idx];
+        let Some(stem) = f.name.strip_prefix("VTS_").and_then(|r| r.strip_suffix("_0.IFO")).filter(|r| r.len() == 2) else {
+            continue;
+        };
+        let Some(rel) = l0.checked_sub(f.lba) else { continue };
+        let (name, stem) = (f.name.clone(), stem.to_string());
+        let mut data = match &f.data {
+            Some(d) => d.clone(),
+            None => std::fs::read(&f.source).map_err(|error| ImageError::Io { path: f.source.clone(), error })?,
+        };
+        if clear_seamless_at(&mut data, rel)? == 0 {
+            continue;
+        }
+        let bup = format!("VTS_{stem}_0.BUP");
+        for g in plan.files.iter_mut().filter(|g| g.name == name || g.name == bup) {
+            // A deduplicated twin shares the extent of its original and stores no data itself.
+            if g.duplicate_of.is_none() {
+                g.data = Some(data.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Adds `shift` to the start sector of every title in titleset ≥ `from_vts` (TT_SRPT).
 pub fn patch_tt_srpt(vmg_ifo: &mut [u8], from_vts: u32, shift: u32) -> Result<(), ImageError> {
     let bad = || ImageError::NotDvdVideo("VIDEO_TS.IFO is corrupt".into());
@@ -191,7 +271,11 @@ pub fn plan_disc_with(
         None => choose_layer_break(plan.total_sectors, &cell_starts(&plan)?, caps)?,
     };
     let Some(LayerBreak { padding: Some((vts, pad)), .. }) = lb else {
-        return Ok(DiscPlan { image: plan, layer_break: lb });
+        let mut image = plan;
+        if let Some(lb) = lb {
+            clear_seamless_at_break(&mut image, lb.l0_sectors)?;
+        }
+        return Ok(DiscPlan { image, layer_break: lb });
     };
     let mut overrides = HashMap::new();
     for name in ["VIDEO_TS.IFO", "VIDEO_TS.BUP"] {
@@ -200,8 +284,10 @@ pub fn plan_disc_with(
         patch_tt_srpt(&mut data, vts, pad)?;
         overrides.insert(name.to_string(), data);
     }
-    let padded = plan_image_with(video_ts, label, &HashMap::from([(vts, pad)]), &overrides, audio_ts)?;
+    let mut padded = plan_image_with(video_ts, label, &HashMap::from([(vts, pad)]), &overrides, audio_ts)?;
     debug_assert_eq!(padded.total_sectors, plan.total_sectors + pad);
+    // Engines accept a layer break only at a non-seamless cell (sector computed on the shifted plan).
+    clear_seamless_at_break(&mut padded, lb.map_or(0, |b| b.l0_sectors))?;
     Ok(DiscPlan { image: padded, layer_break: lb })
 }
 
@@ -303,5 +389,59 @@ mod tests {
         patch_tt_srpt(&mut ifo, 2, 7).unwrap();
         assert_eq!(be32(&ifo, b + 8 + 8), Some(100));
         assert_eq!(be32(&ifo, b + 20 + 8), Some(907));
+    }
+
+    /// VTS IFO with one PGC of two cells (vob 1/cell 1 at rel 100, vob 1/cell 2 at rel 200).
+    fn vts_ifo(flags: [u8; 2]) -> Vec<u8> {
+        let sec = SECTOR as usize;
+        let mut ifo = vec![0u8; 3 * sec];
+        ifo[..12].copy_from_slice(b"DVDVIDEO-VTS");
+        ifo[0xC4..0xC8].copy_from_slice(&50u32.to_be_bytes());
+        ifo[0xCC..0xD0].copy_from_slice(&1u32.to_be_bytes());
+        ifo[0xE0..0xE4].copy_from_slice(&2u32.to_be_bytes());
+        // C_ADT (sector 2): starts are relative to VTSTT_VOBS (50).
+        let c = 2 * sec;
+        ifo[c + 4..c + 8].copy_from_slice(&(8 + 24 - 1u32).to_be_bytes());
+        for (i, (cell, start)) in [(1u8, 50u32), (2, 150)].iter().enumerate() {
+            let e = c + 8 + 12 * i;
+            ifo[e..e + 2].copy_from_slice(&1u16.to_be_bytes());
+            ifo[e + 2] = *cell;
+            ifo[e + 4..e + 8].copy_from_slice(&start.to_be_bytes());
+        }
+        // PGCIT (sector 1) with one PGC at +16.
+        let b = sec;
+        ifo[b..b + 2].copy_from_slice(&1u16.to_be_bytes());
+        ifo[b + 12..b + 16].copy_from_slice(&16u32.to_be_bytes());
+        let pgc = b + 16;
+        ifo[pgc + 3] = 2;
+        ifo[pgc + 0xE8..pgc + 0xEA].copy_from_slice(&0xF0u16.to_be_bytes());
+        ifo[pgc + 0xEA..pgc + 0xEC].copy_from_slice(&0x130u16.to_be_bytes());
+        for j in 0..2 {
+            ifo[pgc + 0xF0 + 24 * j] = flags[j];
+            ifo[pgc + 0x130 + 4 * j..pgc + 0x130 + 4 * j + 2].copy_from_slice(&1u16.to_be_bytes());
+            ifo[pgc + 0x130 + 4 * j + 3] = j as u8 + 1;
+        }
+        ifo
+    }
+
+    #[test]
+    fn clear_seamless_only_at_break_cell() {
+        let mut ifo = vts_ifo([0x0A, 0x0A]);
+        let pgc = SECTOR as usize + 16;
+        // rel 200 = C_ADT start 150 + VTSTT_VOBS 50: second cell only; the STC bit (0x02) stays.
+        assert_eq!(clear_seamless_at(&mut ifo, 200).unwrap(), 1);
+        assert_eq!((ifo[pgc + 0xF0], ifo[pgc + 0xF0 + 24]), (0x0A, 0x02));
+        // Already non-seamless: nothing to change.
+        assert_eq!(clear_seamless_at(&mut ifo, 200).unwrap(), 0);
+    }
+
+    #[test]
+    fn clear_seamless_misses_and_corrupt() {
+        let mut ifo = vts_ifo([0x08, 0x08]);
+        let before = ifo.clone();
+        assert_eq!(clear_seamless_at(&mut ifo, 123).unwrap(), 0);
+        assert_eq!(ifo, before);
+        assert!(clear_seamless_at(&mut ifo[..3000], 200).is_err());
+        assert!(clear_seamless_at(&mut [0u8; 64], 0).is_err());
     }
 }
