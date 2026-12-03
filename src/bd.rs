@@ -21,7 +21,7 @@ use crate::author::{AuthorError, ClipSource, MenuFrame, Resolution, TvStandard};
 use crate::bd_menu::{self, BdNav};
 use crate::hdmv;
 use crate::bd_author::{BdProject, BdSubTrack, BdTitleFiles, SubKind};
-use crate::calculator::{Clamp, DiscType, EncodingProfile};
+use crate::calculator::{Clamp, DiscLimits, DiscType, EncodingProfile};
 use crate::config::HwAccelMode;
 use crate::dvd::{
     apply_selection, available_cpus, cancellable, chapter_starts, custom_chapters, default_jobs, display_path, job, remove_old_output,
@@ -271,6 +271,12 @@ impl BdTitle {
         self.audio_outs(layout).iter().map(|o| o.kbps()).sum()
     }
 
+    /// Video VBV maxrate for this title: the disc's buffer rate, lowered so video + audio + PG
+    /// still fit the TS arrival rate (`max_total_kbps`) even over one second.
+    fn video_maxrate_kbps(&self, layout: &Layout, limits: &DiscLimits) -> u32 {
+        title_video_maxrate_kbps(limits, self.audio_kbps(layout), layout.subs.len())
+    }
+
     /// Menu/report label of each selected audio stream, with the channel layout of its disc slot.
     fn audio_labels(&self, layout: &Layout) -> Vec<String> {
         let all = probe::audio_labels(&self.info, self.track_label_mode, self.ui_lang);
@@ -290,6 +296,16 @@ impl BdTitle {
         let ext = (0..exts.len()).map(|i| all[ext_start + i].clone());
         self.in_disc_order(emb.chain(ext).collect())
     }
+}
+
+/// Per-title video VBV maxrate: `limits.vbv_maxrate_kbps` capped by what the TS arrival rate leaves
+/// after audio (peak figures, see `AudioOut::kbps`) and PG tracks. The arrival rate counts 188-byte
+/// packets carrying 184 payload bytes, so the elementary streams get 184/188 of it; PG reserves
+/// 300 kbit/s per track (typical bitmap-subtitle bursts, far below the 16 Mbit/s format peak).
+fn title_video_maxrate_kbps(limits: &DiscLimits, audio_kbps: u32, sub_tracks: usize) -> u32 {
+    let payload = u64::from(limits.max_total_kbps) * 184 / 188;
+    let rest = payload.saturating_sub(u64::from(audio_kbps) + 300 * sub_tracks as u64) as u32;
+    limits.vbv_maxrate_kbps.min(rest).max(limits.min_video_kbps)
 }
 
 /// Size of all files below `dir` in MB.
@@ -665,9 +681,11 @@ async fn build_menus(
     let BuildMenusParams { layout, titles, groups, disc, opts, rate, work, jobs } = p;
     let cancel = &opts.cancel;
     let template = |e: crate::layout::LayoutError| BuildError::Template(e.to_string());
-    // The setting switches the layout's intros off; without intro data nothing else changes.
+    // The setting switches the layout's intros off; without intro data nothing else changes. Still
+    // menus (no motion_menu) too: an intro planned here would put the IG and the loop mark behind
+    // a one-frame clip, so the buttons never appear.
     let silent;
-    let layout = if layout.animations && !opts.menu_animations {
+    let layout = if layout.animations && !(opts.menu_animations && opts.motion_menu) {
         silent = crate::layout::CustomLayout { animations: false, ..layout.clone() };
         &silent
     } else {
@@ -991,8 +1009,9 @@ pub async fn build_bd(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send)) 
         }
     }
     // The disc's video buffer: the copy check and the muxer's added timing use the same model.
-    let copy_vbv = (u64::from(limits.vbv_maxrate_kbps) * 1000, u64::from(limits.vbv_bufsize_kbit) * 1000);
     for t in titles.iter_mut().filter(|t| t.video_mode != BdVideoMode::Encode) {
+        // Per title: its audio and PG tracks lower the maxrate; a violation takes the path below.
+        let copy_vbv = (u64::from(t.video_maxrate_kbps(&layout, &limits)) * 1000, u64::from(limits.vbv_bufsize_kbit) * 1000);
         let max = limits.max_video_kbps.min(limits.max_total_kbps.saturating_sub(t.audio_kbps(&layout)));
         let mut verdict = encoder::bd_video_copy(&t.info, t.rate, t.resolution, t.video, max, opts.disc.is_avchd());
         if verdict.is_ok() {
@@ -1174,7 +1193,6 @@ pub async fn build_bd(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send)) 
     log(Event::Step(tf!(opts.ui_lang, "bd_encode_titles", count = count, passes = passes, jobs = encode_jobs, kbps = plan.video_kbps)));
     log(Event::Phase(BuildPhase::Encoding { index: 0, count }));
     let limits = opts.disc.limits();
-    let vbv = (limits.vbv_maxrate_kbps, limits.vbv_bufsize_kbit);
     let layout = Arc::new(layout);
     let titles: Vec<Arc<BdTitle>> = titles.into_iter().map(Arc::new).collect();
     let jobs: Vec<Job<TitleJob>> = titles
@@ -1182,9 +1200,10 @@ pub async fn build_bd(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send)) 
         .zip(&encoders)
         .map(|(t, &encoder)| {
             let (t, tools, work, layout) = (t.clone(), tools.clone(), work.clone(), layout.clone());
-            let video_kbps = t.copy_kbps.unwrap_or_else(|| crate::dvd::weighted_video_kbps(opts.disc, plan.video_kbps, t.weight, t.audio_kbps(&layout), floor));
+            let maxrate_kbps = t.video_maxrate_kbps(&layout, &limits);
+            let video_kbps = t.copy_kbps.unwrap_or_else(|| crate::dvd::weighted_video_kbps(opts.disc, plan.video_kbps, t.weight, t.audio_kbps(&layout), floor).min(maxrate_kbps));
             let (two_pass, fast, hw_decode) = (opts.two_pass, opts.fast_encode, opts.hw_decode.then_some(opts.hw_accel));
-            let (maxrate_kbps, bufsize_kbit) = vbv;
+            let bufsize_kbit = limits.vbv_bufsize_kbit;
             job(move |progress| async move {
                 encode_bd_title(
                     &tools,
@@ -1301,7 +1320,7 @@ pub async fn build_bd(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send)) 
                     })
                     .collect(),
                 resolution: t.resolution,
-                copy_vbv: t.copy_kbps.map(|_| copy_vbv),
+                copy_vbv: t.copy_kbps.map(|_| (u64::from(t.video_maxrate_kbps(&layout, &limits)) * 1000, u64::from(limits.vbv_bufsize_kbit) * 1000)),
             })
             .collect(),
     };
@@ -1318,9 +1337,27 @@ pub async fn build_bd(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send)) 
     let bdmv_dir = bd_root.join("BDMV");
     crate::bd_mux::create_skeleton(&bdmv_dir).at(&bdmv_dir)?;
     let mut mux_log = String::new();
+    // shortcut: no pop-up on AVCHD (its HDMV subset is not verified for pop-up IG); revisit with a
+    // player test.
+    let popup_layout = menu_layout.filter(|_| !opts.disc.is_avchd());
+    let off_label = crate::i18n::tr_key(opts.ui_lang, "layout.aus").unwrap_or_else(|| "Off".into());
     for i in 0..titles.len() {
         cancel.check()?;
-        let job = project.mux_job(i, menu_count + i, &work, &bdmv_dir);
+        let mut job = project.mux_job(i, menu_count + i, &work, &bdmv_dir);
+        if let Some(menu_look) = popup_layout {
+            let t = &titles[i];
+            let (w, h) = t.resolution.frame_size(TvStandard::Pal);
+            // Marks the playlist keeps (bd_clip drops those past the clip end; 1 s of margin).
+            let chapters = job.chapters.iter().filter(|&&c| c < job.duration_secs - 1.0).count();
+            let (audio, subs) = (t.audio_labels(&layout), t.subtitle_labels());
+            let spec = bd_menu::PopupSpec { frame: MenuFrame::square(w, h), rate: t.rate, chapters, audio: &audio, subs: &subs, off: &off_label };
+            if let Some(ig) = bd_menu::popup_menu(menu_look, &spec) {
+                // Sub-clips follow all title clips (no playlist of their own).
+                let number = menu_count + titles.len() + i;
+                let sub = crate::bd_mux::mux_popup_subclip(&crate::igs::build_sup(&ig), number, &bdmv_dir).at(&bdmv_dir)?;
+                job.popup = Some(sub);
+            }
+        }
         mux_log.push_str(&cancellable(cancel, crate::bd_mux::mux_title(&tools, &job)).await?);
     }
     let nav = menus.as_ref().map_or_else(|| bd_menu::plan_without_menus(titles.len()), |m| m.nav.clone());
@@ -1385,6 +1422,14 @@ pub async fn build_bd(opts: &BuildOptions, log: &mut (dyn FnMut(Event) + Send)) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_maxrate_leaves_room_for_audio() {
+        let l = DiscType::Bd25.limits();
+        assert_eq!(title_video_maxrate_kbps(&l, 192, 0), 40_000, "stereo AC-3 keeps the VBV rate");
+        assert_eq!(title_video_maxrate_kbps(&l, 4 * 4000, 2), 30_378, "46 978 payload - 16 000 audio - 600 PG");
+        assert_eq!(title_video_maxrate_kbps(&l, 4 * 8000, 0), 14_978);
+    }
 
     #[test]
     fn title_encoders_per_mode() {

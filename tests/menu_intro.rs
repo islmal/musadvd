@@ -147,9 +147,10 @@ fn ig_menu(rate_code: u8, pts: u32, sparse: bool) -> IgMenu {
         width: 1920,
         height: 1080,
         frame_rate_code: rate_code,
+        ui_model: 0,
         default_selected: None,
         palette: vec![[16, 128, 128, 0], [235, 128, 128, 255], [81, 90, 240, 255], [145, 54, 34, 255]],
-        buttons: vec![IgButton { id: 1, x: 0, y: 600, up: 1, down: 1, left: 1, right: 1, selected: 1, activated: 2, auto_action: false, commands: vec![] }],
+        buttons: vec![IgButton { id: 1, x: 0, y: 600, up: 1, down: 1, left: 1, right: 1, normal: 0xFFFF, selected: 1, activated: 2, auto_action: false, commands: vec![] }],
         objects: vec![
             IgObject { id: 1, width: w as u16, height: h as u16, rle: rle.clone() },
             IgObject { id: 2, width: w as u16, height: h as u16, rle },

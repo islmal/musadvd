@@ -16,7 +16,7 @@ use md5::{Digest, Md5};
 use crate::config::{StudioBuild, StudioFilter};
 
 use super::label::{sanitize_udf_label, sanitize_volume_label};
-use super::layerbreak::{cell_starts, choose_layer_break, patch_tt_srpt, plan_disc_with, Capacities, LayerBreak, PlanError};
+use super::layerbreak::{cell_starts, clear_seamless_at_break, choose_layer_break, patch_tt_srpt, plan_disc_with, Capacities, LayerBreak, PlanError};
 use super::reader::{write_layout, Split, SplitWriter};
 use super::source::StreamSource;
 use super::udf::{self, plan_image_with, plan_image_with_file_padding, plan_tree, scan, ImageError, ImagePlan, Timestamp, Transform, TreeEntry, TreeOptions, SECTOR};
@@ -504,6 +504,10 @@ fn plan_content(input: &BuildInput, cfg: &StudioBuild) -> Result<BuildPlan, Buil
             };
             if cfg.dvd.fix_vts_sectors {
                 image = fix_dvd_sectors(&video_ts, &label, image, layer_break, &bup_padding, cfg.dvd.create_audio_ts, &mut warnings)?;
+            }
+            if let Some(lb) = layer_break {
+                // Engines accept a layer break only at a non-seamless cell; patching keeps all sizes.
+                clear_seamless_at_break(&mut image, lb.l0_sectors)?;
             }
             warnings.extend(ecc_shared(&image));
             Ok(BuildPlan { content, label, image: BuiltImage::Udf(image), layer_break, skipped: vec![], warnings, timestamp })

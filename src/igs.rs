@@ -24,6 +24,8 @@ pub struct IgButton {
     pub down: u16,
     pub left: u16,
     pub right: u16,
+    /// Object of the normal state; 0xFFFF = none (the menu video shows the button).
+    pub normal: u16,
     pub selected: u16,
     pub activated: u16,
     /// `auto_action_flag`: the commands run as soon as the button is selected.
@@ -37,6 +39,11 @@ pub struct IgMenu {
     pub height: u16,
     /// Frame-rate code of the video (BD: 1 = 24000/1001, 2 = 24, 3 = 25, 4 = 30000/1001, 6 = 50, 7 = 60000/1001).
     pub frame_rate_code: u8,
+    /// `user_interface_model`: 0 = always on (menu clips, multiplexed into the menu's clip), 1 = pop-up
+    /// (opened with the remote's pop-up key). A pop-up is always written as a preloaded
+    /// (`stream_model` 1, Out-of-Mux) stream in its own sub-clip, as TMPGEnc Authoring Works writes
+    /// it: the PS4 shows a multiplexed pop-up at once and ignores the pop-up key.
+    pub ui_model: u8,
     /// Button selected on entry; `None` = 0xFFFF (take it from PSR10, survives menu loops).
     pub default_selected: Option<u16>,
     /// 256 entries of `[Y, Cr, Cb, alpha]`.
@@ -149,8 +156,8 @@ fn ics_payload(m: &IgMenu) -> Vec<u8> {
         for n in [b.up, b.down, b.left, b.right] {
             page.extend(n.to_be_bytes());
         }
-        page.extend(0xFFFFu16.to_be_bytes()); // normal: start / end / repeat (nothing)
-        page.extend(0xFFFFu16.to_be_bytes());
+        page.extend(b.normal.to_be_bytes()); // normal: start / end object, no repeat
+        page.extend(b.normal.to_be_bytes());
         page.push(0);
         page.push(0xFF); // selected sound
         page.extend(b.selected.to_be_bytes());
@@ -164,9 +171,11 @@ fn ics_payload(m: &IgMenu) -> Vec<u8> {
             page.extend(c);
         }
     }
-    // interactive_composition: stream_model 0 (multiplexed) and ui_model 0 (always on) are one
-    // zero byte, followed by the two 33-bit time-out PTS fields (0 = none).
-    let mut ic = vec![0u8; 11];
+    // interactive_composition: stream_model (bit 7, 0 = multiplexed, 1 = preloaded), ui_model (bit
+    // 6), 6 reserved bits; only stream_model 0 is followed by the two 33-bit time-out PTS fields,
+    // each behind 7 reserved bits (0 = none). libbluray `_decode_interactive_composition`.
+    let pop_up = m.ui_model == 1;
+    let mut ic = if pop_up { vec![0xC0] } else { vec![0u8; 11] };
     ic.extend([0, 0, 0]); // user_time_out_duration
     ic.push(1); // pages
     ic.extend(page);
@@ -235,11 +244,12 @@ mod tests {
             width: 1920,
             height: 1080,
             frame_rate_code: 1,
+            ui_model: 0,
             default_selected: Some(1),
             palette: vec![[16, 128, 128, 0], [235, 128, 128, 255]],
             buttons: vec![
-                IgButton { id: 1, x: 100, y: 100, up: 1, down: 2, left: 1, right: 1, selected: 1, activated: 1, auto_action: false, commands: vec![[0; 12]] },
-                IgButton { id: 2, x: 100, y: 300, up: 1, down: 2, left: 2, right: 2, selected: 1, activated: 1, auto_action: true, commands: vec![] },
+                IgButton { id: 1, x: 100, y: 100, up: 1, down: 2, left: 1, right: 1, normal: 0xFFFF, selected: 1, activated: 1, auto_action: false, commands: vec![[0; 12]] },
+                IgButton { id: 2, x: 100, y: 300, up: 1, down: 2, left: 2, right: 2, normal: 0xFFFF, selected: 1, activated: 1, auto_action: true, commands: vec![] },
             ],
             objects: vec![IgObject { id: 1, width: 4, height: 2, rle: rle_encode(&[1; 8], 4, 2) }],
             pts: 90_000,
@@ -307,6 +317,23 @@ mod tests {
         assert_eq!(ods[1].1[3], 0x00);
         assert_eq!(ods[2].1[3], 0x40);
         assert_eq!(ods.iter().map(|s| s.1.len()).sum::<usize>(), 150_000 + 11 + 4 + 4);
+    }
+
+    #[test]
+    fn ui_model_bit() {
+        let mut m = menu();
+        // 12-byte composition header (state at 7, 24-bit IC length at 9), then IC byte 0.
+        assert_eq!(parse(&build_sup(&m))[0].1[7], 0x80);
+        assert_eq!(parse(&build_sup(&m))[0].1[12], 0x00);
+        assert_eq!(parse(&build_sup(&m))[0].1[26], 1, "time-outs, user time-out, one page");
+        m.ui_model = 1;
+        let ics = &parse(&build_sup(&m))[0].1;
+        assert_eq!(ics[12], 0xC0, "stream_model 1 (preloaded), ui_model 1");
+        // No time-out PTS fields: user_time_out_duration 0, then one page; the IC is 10 bytes shorter.
+        assert_eq!(&ics[13..17], &[0, 0, 0, 1]);
+        assert_eq!(ics.len() + 10, parse(&build_sup(&menu()))[0].1.len());
+        let ic_len = u32::from_be_bytes([0, ics[9], ics[10], ics[11]]) as usize;
+        assert_eq!(ics.len(), 12 + ic_len);
     }
 
     #[test]

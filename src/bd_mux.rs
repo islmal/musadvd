@@ -1,10 +1,10 @@
 //! Origin: derived from tsMuxer 2.7.0 (Apache-2.0, justdan96/tsMuxer); see THIRD_PARTY_NOTICES.md.
 //! Native BDAV muxer: H.264 + audio + PGS/IGS of one title or menu into an `.m2ts` with its clip
 //! and playlist files. Replaces tsMuxeR 2.7.0 (Apache-2.0; derived from its scheduling, see
-//! STATUS.md): access units are written in DTS order, with a PCR packet (PID 0x1001) every few
-//! thousand ticks of 90 kHz, PAT/PMT alongside and a SIT about once a second; the 27 MHz arrival
-//! time stamps (ATS) are interpolated between PCR packets. The PCR starts 500 ms before the first
-//! picture's PTS (tsMuxeR sent a PCR every 7000 ticks, here it is at least every 3000).
+//! STATUS.md): access units are written in DTS order, with a PCR packet (PID 0x1001) at least
+//! every 33 ms, PAT/PMT alongside and a SIT about once a second; the 27 MHz arrival time stamps
+//! (ATS) come from the arrival schedule below. The PCR starts 500 ms before the first picture's
+//! PTS (tsMuxeR sent a PCR every 7000 ticks of 90 kHz, here it is at least every 3000).
 //!
 //! ffmpeg is the demuxer: it copies the title's `.mkv` into an MPEG-TS pipe (one PES per picture
 //! or audio frame, LPCM as `pcm_bluray`), this module re-packetises that. Video timestamps are
@@ -15,14 +15,31 @@
 //! HRD, buffering-period and picture-timing SEI); for a stream-copied title that lacks it,
 //! [`TimingRepair`] adds it the way tsMuxeR's `--insertSEI` did, with delays from the disc's
 //! buffer model ([`scan_video`] checks the stream fits that model before the copy is chosen).
-//! shortcut: T-STD buffer behaviour of the transport stream is not simulated.
+//!
+//! Arrival schedule (a forward leaky bucket, the core of a T-STD model; see [`Packetizer::send`]):
+//! the packet order is fixed (DTS order), only the arrival time stamps are chosen, one packet at a
+//! time as it is written. STC = ATC (27 MHz): every PCR carries its own packet's ATS. Each packet
+//! of an access unit arrives at
+//!   max(nominal = DTS - lead, previous ATS + 846 ticks, when its stream buffer has room),
+//! where `lead` is the first unit's DTS minus (first PTS - 500 ms), as tsMuxeR. 846 ticks of
+//! 27 MHz per 188-byte TS packet is 48 Mbit/s of transport stream bytes (TS_recording_rate counts
+//! the TS packets, not the 4-byte TP_extra_header; that would be 864). A burst (IDR picture) is
+//! thereby pushed later, into the lead, never earlier, so buffers fill no more than at the
+//! nominal schedule. A packet that would still come later than DTS - 10 ms arrives at that
+//! deadline (or right after its predecessor) instead, over the rate or buffer limit: an underflow
+//! is worse than a short overshoot; [`TStdStats`] counts those. PCR (≤ 33 ms) and PAT/PMT
+//! (≤ 56 ms) are inserted in front of a packet whose arrival would otherwise break their interval.
+//! Buffers modelled: video = the HRD CPB, PG/IG = their 1 MiB coded data buffer.
+//! shortcut: no transport buffer (TB, 512 bytes) / leak rate Rx and no audio EB (BD audio EB sizes
+//! not at hand): audio never arrives before DTS - lead, which bounds it to ~0.5 s of audio, as
+//! tsMuxeR; model them if a deck still stutters on audio-heavy titles.
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::bd_clip::{self, Clip, Codec, EpEntry, Playlist, Stream};
+use crate::bd_clip::{self, Clip, Codec, EpEntry, Playlist, Stream, SubClip};
 use crate::h264::{self, Hrd, Sps, Vbv};
 use crate::tools::{ToolError, Toolchain};
 
@@ -41,6 +58,15 @@ const TRACK_ENDED_LAG: i64 = 900_000;
 /// Files are padded to 32 packets (6144 bytes).
 const ALIGN_PACKETS: usize = 32;
 const ATS_MASK: u64 = 0x3FFF_FFFF;
+/// One 188-byte TS packet at 48 Mbit/s, in 27 MHz ticks (1504 bits * 27 / 48 = 846 exactly).
+const PACKET_TICKS: i64 = 188 * 8 * 27 / 48;
+/// A packet must be in its buffer this long (10 ms, 27 MHz) before its DTS: transfer from the
+/// transport buffer plus slack for real decoders.
+const DTS_GUARD: i64 = 270_000;
+/// HDMV PG / IG coded data buffer (BD-ROM graphics decoder model): 1 MiB.
+const GRAPHICS_BUFFER: u64 = 1 << 20;
+/// Video buffer when the stream signals no HRD: the BD encodes' 30 Mbit CPB (calculator.rs).
+const DEFAULT_CPB_BITS: u64 = 30_000_000;
 
 /// Service information table with the AVC peak-rate descriptor, as tsMuxeR writes it.
 const SIT: [u8; 28] = [
@@ -85,7 +111,9 @@ pub struct Au {
     kind: Kind,
     pts: i64,
     dts: i64,
-    /// Duration in 90 kHz ticks (0 for subtitle segments).
+    /// Duration in 90 kHz ticks (0 for subtitle segments). Only the clock tests read it since the
+    /// arrival schedule no longer stretches the last packets to the end of the last unit.
+    #[allow(dead_code)]
     dur: i64,
     payload: Vec<u8>,
 }
@@ -124,35 +152,133 @@ fn pes_bytes(au: &Au) -> Vec<u8> {
 // Packetiser
 // ---------------------------------------------------------------------------------------------
 
+/// Packets the arrival schedule had to place against a limit to meet their DTS (module docs).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TStdStats {
+    /// Sent faster than 48 Mbit/s or into a full buffer, still in time.
+    pub over_limit: u32,
+    /// Arriving later than DTS - 10 ms even so (content above the limits).
+    pub late: u32,
+}
+
+/// Elementary buffer of one stream: bytes in it and their removal times (DTS, 27 MHz).
+struct EsBuffer {
+    size: u64,
+    fill: u64,
+    out: VecDeque<(i64, u64)>,
+}
+
 struct Packetizer<W: Write> {
     out: W,
     streams: Vec<Stream>,
     cc: HashMap<u16, u8>,
-    /// Packets since the last PCR packet, still without arrival time.
-    pending: Vec<[u8; bd_clip::PACKET]>,
     written: u32,
-    first: Option<(i64, i64)>, // (min DTS, fixed PCR offset)
-    last_pcr: Option<i64>,
-    last_pmt: i64,
+    /// Nominal arrival = DTS - lead (90 kHz); set by the first unit.
+    lead: Option<i64>,
+    /// ATS of the last packet and times of the last PCR / PSI / SIT (27 MHz).
+    ats: i64,
+    last_pcr: i64,
+    last_psi: i64,
     last_sit: i64,
-    prev27: i64,
-    end_dts: i64,
+    buffers: HashMap<u16, EsBuffer>,
+    stats: TStdStats,
     ep: Vec<EpEntry>,
 }
 
 impl<W: Write> Packetizer<W> {
-    fn new(out: W, streams: Vec<Stream>) -> Self {
-        Packetizer { out, streams, cc: HashMap::new(), pending: Vec::new(), written: 0, first: None, last_pcr: None, last_pmt: 0, last_sit: 0, prev27: 0, end_dts: 0, ep: Vec::new() }
+    /// `video_cpb_bits`: the video stream's buffer (HRD CPB size).
+    fn new(out: W, streams: Vec<Stream>, video_cpb_bits: u64) -> Self {
+        let size = |c: Codec| match c {
+            Codec::H264 => Some(video_cpb_bits / 8),
+            Codec::Pgs | Codec::Ig => Some(GRAPHICS_BUFFER),
+            _ => None,
+        };
+        let buffers = streams.iter().filter_map(|s| Some((s.pid, EsBuffer { size: size(s.codec)?, fill: 0, out: VecDeque::new() }))).collect();
+        let never = i64::MIN / 4;
+        Packetizer { out, streams, cc: HashMap::new(), written: 0, lead: None, ats: 0, last_pcr: never, last_psi: never, last_sit: never, buffers, stats: TStdStats::default(), ep: Vec::new() }
     }
 
     fn count(&self) -> u32 {
-        self.written + self.pending.len() as u32
+        self.written
     }
 
-    fn push(&mut self, ts: [u8; 188]) {
-        let mut p = [0u8; bd_clip::PACKET];
-        p[4..].copy_from_slice(&ts);
-        self.pending.push(p);
+    /// Writes `ts` with arrival time `at` (27 MHz).
+    fn emit(&mut self, ts: &[u8; 188], at: i64) -> io::Result<()> {
+        self.out.write_all(&((at as u64 & ATS_MASK) as u32).to_be_bytes())?;
+        self.out.write_all(ts)?;
+        self.written += 1;
+        self.ats = at;
+        Ok(())
+    }
+
+    /// Writes a packet of `len` PES bytes of a unit with `dts` (90 kHz) at its arrival time (module
+    /// docs), after the PSI / PCR it needs in front; returns its packet number.
+    fn send(&mut self, ts: &[u8; 188], pid: u16, len: u64, dts: i64) -> io::Result<u32> {
+        let lead = self.lead.expect("set by the first unit");
+        let deadline = dts * 300 - DTS_GUARD;
+        let mut t = ((dts - lead) * 300).max(self.ats + PACKET_TICKS);
+        if let Some(b) = self.buffers.get_mut(&pid) {
+            while let Some(&(at, n)) = b.out.front() {
+                // Removed by then, or removed later but the packet does not fit before.
+                if at > t && b.fill + len <= b.size {
+                    break;
+                }
+                t = t.max(at);
+                b.fill -= n;
+                b.out.pop_front();
+            }
+        }
+        // shortcut: in this branch the buffer may have released bytes it still holds (they leave
+        // before this unit's DTS anyway); the overshoot is counted, not tracked.
+        let squeezed = t > deadline;
+        if squeezed {
+            t = deadline.max(self.ats + 1);
+            if t > deadline {
+                self.stats.late += 1;
+            } else {
+                self.stats.over_limit += 1;
+            }
+        }
+        self.service(t)?;
+        let t = t.max(self.ats + if squeezed { 1 } else { PACKET_TICKS });
+        if let Some(b) = self.buffers.get_mut(&pid) {
+            b.fill += len;
+            match b.out.back_mut() {
+                Some(last) if last.0 == dts * 300 => last.1 += len,
+                _ => b.out.push_back((dts * 300, len)),
+            }
+        }
+        let spn = self.written;
+        self.emit(ts, t)?;
+        Ok(spn)
+    }
+
+    /// PAT / PMT (/ SIT) and a PCR in front of a packet due at `t` whose arrival would otherwise
+    /// leave more than 33 ms since the last PCR (several for a gap) or 56 ms since the last PMT.
+    /// Keeps `ats + 5 packets <= last PCR + 33 ms` after every data packet, so a group of four
+    /// fits in time.
+    fn service(&mut self, t: i64) -> io::Result<()> {
+        let (pcr_ticks, psi_ticks) = (PCR_DELTA * 300, PSI_DELTA * 300);
+        while t + 5 * PACKET_TICKS > self.last_pcr + pcr_ticks {
+            let mut at = (self.ats + PACKET_TICKS).max(t.min(self.last_pcr + pcr_ticks - 4 * PACKET_TICKS));
+            // Waiting for the next PCR would leave the PMT too old.
+            let psi = at + pcr_ticks > self.last_psi + psi_ticks;
+            if psi {
+                self.pat(at)?;
+                self.pmt(at + PACKET_TICKS)?;
+                at += 2 * PACKET_TICKS;
+                if at - self.last_sit > SIT_INTERVAL * 300 {
+                    self.last_sit = at;
+                    self.section(0x1F, &SIT, at)?;
+                    at += PACKET_TICKS;
+                }
+            }
+            self.pcr(at)?;
+            if psi {
+                self.last_psi = at;
+            }
+        }
+        Ok(())
     }
 
     fn next_cc(&mut self, pid: u16) -> u8 {
@@ -162,22 +288,22 @@ impl<W: Write> Packetizer<W> {
         v
     }
 
-    /// A PSI section in one packet.
-    fn section(&mut self, pid: u16, body: &[u8]) {
+    /// A PSI section in one packet, arriving at `at`.
+    fn section(&mut self, pid: u16, body: &[u8], at: i64) -> io::Result<()> {
         let mut ts = [0xFFu8; 188];
         ts[..4].copy_from_slice(&[0x47, 0x40 | (pid >> 8) as u8, pid as u8, 0x10 | self.next_cc(pid)]);
         ts[4] = 0;
         ts[5..5 + body.len()].copy_from_slice(body);
-        self.push(ts);
+        self.emit(&ts, at)
     }
 
-    fn pat(&mut self) {
+    fn pat(&mut self, at: i64) -> io::Result<()> {
         let mut s = vec![0x00, 0xB0, 0x11, 0x00, 0x00, 0xC1, 0x00, 0x00, 0x00, 0x00, 0xE0, 0x1F, 0x00, 0x01, 0xE1, 0x00];
         s.extend(crc32_mpeg(&s).to_be_bytes());
-        self.section(0, &s);
+        self.section(0, &s, at)
     }
 
-    fn pmt(&mut self) {
+    fn pmt(&mut self, at: i64) -> io::Result<()> {
         let mut es = Vec::new();
         for s in &self.streams {
             es.push(s.codec.coding_type());
@@ -193,50 +319,27 @@ impl<W: Write> Packetizer<W> {
         s.extend(PROGRAM_INFO);
         s.extend(es);
         s.extend(crc32_mpeg(&s).to_be_bytes());
-        self.section(bd_clip::PMT_PID, &s);
+        self.section(bd_clip::PMT_PID, &s, at)
     }
 
-    fn pat_pmt(&mut self, pcr: i64, force: bool) {
-        if force || pcr - self.last_pmt >= PSI_DELTA {
-            self.last_pmt = pcr;
-            self.pat();
-            self.pmt();
-            if force || pcr - self.last_sit > SIT_INTERVAL {
-                self.last_sit = pcr;
-                self.section(0x1F, &SIT);
-            }
-        }
-    }
-
-    /// PCR packet; gives every packet since the previous PCR its arrival time.
-    fn pcr(&mut self, pcr: i64) -> io::Result<()> {
+    /// PCR packet arriving at `at` (27 MHz), which is also its PCR (STC = ATC).
+    fn pcr(&mut self, at: i64) -> io::Result<()> {
         let pid = bd_clip::PCR_PID;
         let mut ts = [0xFFu8; 188];
         let cc = self.cc.get(&pid).copied().unwrap_or(0); // carries no payload: counter stays
         ts[..4].copy_from_slice(&[0x47, (pid >> 8) as u8, pid as u8, 0x20 | cc]);
         ts[4] = 183;
         ts[5] = 0x10;
-        let base = pcr as u64;
-        ts[6..12].copy_from_slice(&[(base >> 25) as u8, (base >> 17) as u8, (base >> 9) as u8, (base >> 1) as u8, ((base & 1) << 7) as u8 | 0x7E, 0]);
-        self.push(ts);
-        let hi = pcr * 300;
-        let inc = (hi - self.prev27) as f64 / self.pending.len() as f64;
-        let mut cur = self.prev27 as f64;
-        for mut p in std::mem::take(&mut self.pending) {
-            cur += inc;
-            p[..4].copy_from_slice(&((cur.round() as i64 as u64 & ATS_MASK) as u32).to_be_bytes());
-            self.out.write_all(&p)?;
-            self.written += 1;
-        }
-        self.prev27 = hi;
-        self.last_pcr = Some(pcr);
-        Ok(())
+        let (base, ext) = ((at / 300) as u64, (at % 300) as u64);
+        ts[6..12].copy_from_slice(&[(base >> 25) as u8, (base >> 17) as u8, (base >> 9) as u8, (base >> 1) as u8, ((base & 1) << 7) as u8 | 0x7E | (ext >> 8) as u8, ext as u8]);
+        self.last_pcr = at;
+        self.emit(&ts, at)
     }
 
-    /// The PES as TS packets of `pid`; returns their count. `priority` sets `transport_priority`
-    /// on every packet.
-    fn pes(&mut self, pid: u16, data: &[u8], priority: bool) -> u32 {
-        let mut n = 0;
+    /// The PES of a unit with `dts` as TS packets of `pid`; returns the number of its first packet.
+    /// `priority` sets `transport_priority` on every packet.
+    fn pes(&mut self, pid: u16, data: &[u8], priority: bool, dts: i64) -> io::Result<u32> {
+        let mut first = 0;
         for (i, chunk) in data.chunks(184).enumerate() {
             let mut ts = [0xFFu8; 188];
             let cc = self.next_cc(pid);
@@ -253,70 +356,48 @@ impl<W: Write> Packetizer<W> {
                 }
                 ts[4 + stuffing..].copy_from_slice(chunk);
             }
-            self.push(ts);
-            n += 1;
+            let spn = self.send(&ts, pid, chunk.len() as u64, dts)?;
+            if i == 0 {
+                first = spn;
+            }
         }
-        n
+        Ok(first)
     }
 
     fn au(&mut self, au: &Au) -> io::Result<()> {
-        if self.first.is_none() {
+        if self.lead.is_none() {
+            // The first PCR (closing PAT, PMT, SIT) 500 ms before the first picture's PTS.
             let fixed = au.pts - VBV_LEN;
-            self.prev27 = (fixed - 100) * 300;
-            self.first = Some((au.dts, fixed));
+            self.lead = Some(au.dts - fixed);
+            self.ats = fixed * 300 - 4 * PACKET_TICKS;
         }
-        let (min_dts, fixed) = self.first.expect("set above");
-        let pcr = au.dts - min_dts + fixed;
-        match self.last_pcr {
-            None => {
-                self.pat_pmt(pcr, true);
-                self.pcr(pcr)?;
-            }
-            Some(last) if pcr - last >= PCR_DELTA => {
-                self.pat_pmt(pcr, false);
-                self.pcr(pcr)?;
-            }
-            _ => {}
-        }
-        let spn = self.count();
         // AC-3 and DTS core packets carry transport_priority (as from tsMuxeR): the PS4 feeds its
         // DTS decoder only those, so DTS without it stayed silent; DTS-HD extension, LPCM and
         // everything else go without. tsMuxeR marks TrueHD's AC-3 core too.
-        let n = self.pes(au.pid, &pes_bytes(au), matches!(au.kind, Kind::CoreAudio | Kind::TrueHdCore));
+        let spn = self.pes(au.pid, &pes_bytes(au), matches!(au.kind, Kind::CoreAudio | Kind::TrueHdCore), au.dts)?;
         if let Kind::Video { idr: true } = au.kind {
             if self.ep.last().is_none_or(|e| au.pts as u64 > e.pts) {
-                self.ep.push(EpEntry { pts: au.pts as u64, spn, len: (n + 1) * bd_clip::PACKET as u32 });
+                // Up to the picture's last packet, PCR / PSI packets sent in between included.
+                self.ep.push(EpEntry { pts: au.pts as u64, spn, len: (self.count() - spn + 1) * bd_clip::PACKET as u32 });
             }
         }
-        self.end_dts = au.dts + au.dur;
         Ok(())
     }
 
-    /// Pads to a whole number of 6144-byte units and writes everything out; returns the packet
-    /// count and the EP map.
-    fn finish(mut self) -> io::Result<(u32, Vec<EpEntry>)> {
-        let Some((min_dts, fixed)) = self.first else { return Ok((0, Vec::new())) };
+    /// Pads to a whole number of 6144-byte units (null packets at the full rate after the last
+    /// unit); returns the packet count, the EP map and the schedule's statistics.
+    fn finish(mut self) -> io::Result<(u32, Vec<EpEntry>, TStdStats)> {
+        if self.lead.is_none() {
+            return Ok((0, Vec::new(), self.stats));
+        }
         let nulls = (ALIGN_PACKETS - self.count() as usize % ALIGN_PACKETS) % ALIGN_PACKETS;
         for _ in 0..nulls {
             let mut ts = [0xFFu8; 188];
             ts[..4].copy_from_slice(&[0x47, 0x1F, 0xFF, 0x10 | self.next_cc(0x1FFF)]);
-            self.push(ts);
-        }
-        // The packets after the last PCR arrive up to the end of the last access unit.
-        let hi = (self.end_dts - min_dts + fixed) * 300;
-        let n = self.pending.len();
-        if n > 0 {
-            let inc = (hi - self.prev27) as f64 / n as f64;
-            let mut cur = self.prev27 as f64;
-            for mut p in std::mem::take(&mut self.pending) {
-                cur += inc;
-                p[..4].copy_from_slice(&((cur.round() as i64 as u64 & ATS_MASK) as u32).to_be_bytes());
-                self.out.write_all(&p)?;
-                self.written += 1;
-            }
+            self.emit(&ts, self.ats + PACKET_TICKS)?;
         }
         self.out.flush()?;
-        Ok((self.written, self.ep))
+        Ok((self.written, self.ep, self.stats))
     }
 }
 
@@ -1051,9 +1132,13 @@ pub struct MuxJob {
     pub number: usize,
     /// The playlist waits forever at its end (menu pages).
     pub still: bool,
+    /// Menu clip: its playlist gets the menu user-operation mask.
+    pub menu: bool,
     /// `BDMV` folder.
     pub bdmv: PathBuf,
     pub duration_secs: f64,
+    /// Pop-up menu sub-clip ([`mux_popup_subclip`]) the playlist references.
+    pub popup: Option<SubClip>,
 }
 
 /// Creates the folders tsMuxeR created below `BDMV` (and the empty `CERTIFICATE`).
@@ -1124,6 +1209,7 @@ impl MuxJob {
         let mut max_idx_pts = 0i64;
         let mut ep: Vec<EpEntry> = Vec::new();
         let mut packets = 0u32;
+        let mut tstd = TStdStats::default();
 
         loop {
             if !ended {
@@ -1177,7 +1263,9 @@ impl MuxJob {
                     if let Some(dir) = m2ts.parent() {
                         std::fs::create_dir_all(dir)?;
                     }
-                    packetizer = Some(Packetizer::new(BufWriter::with_capacity(1 << 22, std::fs::File::create(&m2ts)?), streams.clone()));
+                    // The video buffer: the disc's for a copy (its HRD is replaced), else the stream's own.
+                    let cpb = self.video.copy_vbv.map(|v| v.1).or_else(|| video.sps.as_ref().and_then(|s| s.nal_hrd()).map(|h| h.cpb_size)).unwrap_or(DEFAULT_CPB_BITS);
+                    packetizer = Some(Packetizer::new(BufWriter::with_capacity(1 << 22, std::fs::File::create(&m2ts)?), streams.clone(), cpb));
                 }
                 // Earliest decode time; ties by PID, then a TrueHD core before its access units.
                 let key = |a: &Au| (a.dts, a.pid, a.kind == Kind::AudioExtension);
@@ -1195,7 +1283,7 @@ impl MuxJob {
             }
         }
         if let Some(p) = packetizer.take() {
-            (packets, ep) = p.finish()?;
+            (packets, ep, tstd) = p.finish()?;
         }
         if packets == 0 {
             return Err(bad("ffmpeg delivered no data".into()));
@@ -1208,7 +1296,7 @@ impl MuxJob {
         let frames = ((max_idx_pts - BASE_PTS) as f64 / dur).round() + 1.0;
         let (start, end) = ((BASE_PTS / 2) as u32, ((BASE_PTS as f64 + frames * dur) as i64 / 2) as u32);
         let clip = Clip { streams, packets, start, end, ep };
-        let list = Playlist { clip: n, start, end, marks: &self.chapters, still: self.still, streams: &clip.streams };
+        let list = Playlist { clip: n, start, end, marks: &self.chapters, still: self.still, menu: self.menu, streams: &clip.streams, popup: self.popup };
         let (clpi, mpls) = (bd_clip::clpi(&clip), bd_clip::mpls(&list));
         for dir in [self.bdmv.clone(), self.bdmv.join("BACKUP")] {
             std::fs::create_dir_all(dir.join("CLIPINF"))?;
@@ -1216,8 +1304,34 @@ impl MuxJob {
             std::fs::write(dir.join(format!("CLIPINF/{n:05}.clpi")), &clpi)?;
             std::fs::write(dir.join(format!("PLAYLIST/{n:05}.mpls")), &mpls)?;
         }
-        Ok(MuxSummary { packets, pictures: video.n as u64, idr: clip.ep.len() })
+        Ok(MuxSummary { packets, pictures: video.n as u64, idr: clip.ep.len(), tstd })
     }
+}
+
+/// Writes a preloaded pop-up menu (`sup`: one epoch-start display set of [`crate::igs::build_sup`]) as
+/// IG-only sub-clip `number` (`.m2ts` + `.clpi`, no playlist of its own): the player reads it whole
+/// before the title's PlayItem starts (SubPath type 3, [`bd_clip::mpls`]). The TS carries PAT / PMT
+/// / SIT and the PCR like a title clip, so the same packetiser writes it.
+pub fn mux_popup_subclip(sup: &[u8], number: usize, bdmv: &Path) -> io::Result<SubClip> {
+    let streams = vec![Stream { pid: bd_clip::IG_PID, codec: Codec::Ig, lang: *b"und", attr: 0, es_info: Vec::new() }];
+    let aus = sup_aus(sup, bd_clip::IG_PID)?;
+    let m2ts = bdmv.join(format!("STREAM/{number:05}.m2ts"));
+    std::fs::create_dir_all(bdmv.join("STREAM"))?;
+    let mut p = Packetizer::new(BufWriter::new(std::fs::File::create(&m2ts)?), streams.clone(), DEFAULT_CPB_BITS);
+    for au in &aus {
+        p.au(au)?;
+    }
+    let (packets, _, _) = p.finish()?;
+    // shortcut: the presentation span is the display set's PTS (start) plus one second, an arbitrary
+    // non-empty IN/OUT for the SubPlayItem; nothing in the sub-clip is presented over time.
+    let start = (aus.iter().map(|a| a.pts).min().unwrap_or(BASE_PTS) / 2) as u32;
+    let sub = SubClip { clip: number, start, end: start + 45_000 };
+    let clpi = bd_clip::clpi(&Clip { streams, packets, start: sub.start, end: sub.end, ep: Vec::new() });
+    for dir in [bdmv.to_path_buf(), bdmv.join("BACKUP")] {
+        std::fs::create_dir_all(dir.join("CLIPINF"))?;
+        std::fs::write(dir.join(format!("CLIPINF/{number:05}.clpi")), &clpi)?;
+    }
+    Ok(sub)
 }
 
 fn video_stream(v: &VideoSpec) -> Stream {
@@ -1232,6 +1346,7 @@ pub struct MuxSummary {
     pub packets: u32,
     pub pictures: u64,
     pub idr: usize,
+    pub tstd: TStdStats,
 }
 
 /// Runs ffmpeg and muxes its output ([`MuxJob::mux`]); returns a log line.
@@ -1337,8 +1452,8 @@ mod tests {
     fn packetizer_pads_and_stamps() {
         let streams = vec![Stream { pid: bd_clip::VIDEO_PID, codec: Codec::H264, lang: *b"und", attr: 0x61, es_info: vec![] }];
         let mut out = Vec::new();
-        let (packets, ep) = {
-            let mut p = Packetizer::new(&mut out, streams);
+        let (packets, ep, _) = {
+            let mut p = Packetizer::new(&mut out, streams, DEFAULT_CPB_BITS);
             for i in 0..4i64 {
                 let payload = [&[0, 0, 0, 1, 0x67][..], &[0, 0, 1, 0x65], &vec![0xAA; 1000 * (i as usize + 1)]].concat();
                 let au = Au { pid: bd_clip::VIDEO_PID, kind: Kind::Video { idr: true }, pts: BASE_PTS + i * 3754, dts: BASE_PTS + i * 3754 - 7508, dur: 3754, payload };
@@ -1366,7 +1481,7 @@ mod tests {
         let streams = vec![Stream { pid: bd_clip::VIDEO_PID, codec: Codec::H264, lang: *b"und", attr: 0x61, es_info: vec![] }];
         let mut out = Vec::new();
         {
-            let mut p = Packetizer::new(&mut out, streams);
+            let mut p = Packetizer::new(&mut out, streams, DEFAULT_CPB_BITS);
             let payload = [&[0, 0, 0, 1, 0x67][..], &[0, 0, 1, 0x65], &[0xAA; 500]].concat();
             p.au(&Au { pid: bd_clip::VIDEO_PID, kind: Kind::Video { idr: true }, pts: BASE_PTS, dts: BASE_PTS - 7508, dur: 3754, payload }).unwrap();
             let audio = |kind, len| Au { pid: bd_clip::AUDIO_PID, kind, pts: BASE_PTS, dts: BASE_PTS, dur: 960, payload: vec![0x55; len] };
@@ -1661,8 +1776,10 @@ mod tests {
             chapters: Vec::new(),
             number: 0,
             still: false,
+            menu: false,
             bdmv: dir.join("BDMV"),
             duration_secs: 30.0,
+            popup: None,
         };
         let mut probe = Probe { ts: &ts, m2ts: dir.join("BDMV/STREAM/00000.m2ts"), size_near_end: None };
         let summary = job.mux(&mut probe).unwrap();
@@ -1673,6 +1790,216 @@ mod tests {
         let out = std::fs::read(dir.join("BDMV/STREAM/00000.m2ts")).unwrap();
         let starts = |pid: u16| out.chunks(bd_clip::PACKET).filter(|p| p[5] & 0x40 != 0 && (p[5] as u16 & 0x1F) << 8 | p[6] as u16 == pid).count();
         assert_eq!((summary.pictures, starts(bd_clip::VIDEO_PID), starts(bd_clip::AUDIO_PID)), (1500, 1500, 63));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `secs` of 24 fps video (IDR of `idr_bytes` every 24 pictures, else `p_bytes`) and 640 kbit/s
+    /// AC-3, muxed in DTS order; returns the m2ts and the schedule's statistics.
+    fn mux_synthetic(secs: i64, idr_bytes: usize, p_bytes: usize) -> (Vec<u8>, TStdStats) {
+        let streams = vec![
+            Stream { pid: bd_clip::VIDEO_PID, codec: Codec::H264, lang: *b"und", attr: 0x61, es_info: vec![] },
+            Stream { pid: bd_clip::AUDIO_PID, codec: Codec::Ac3, lang: *b"eng", attr: 0x61, es_info: vec![] },
+        ];
+        let mut aus = Vec::new();
+        for i in 0..secs * 24 {
+            let idr = i % 24 == 0;
+            let payload = [&[0, 0, 0, 1, 0x67][..], &[0, 0, 1, if idr { 0x65 } else { 0x41 }], &vec![0xAA; if idr { idr_bytes } else { p_bytes }]].concat();
+            let pts = BASE_PTS + i * 3750;
+            aus.push(Au { pid: bd_clip::VIDEO_PID, kind: Kind::Video { idr }, pts, dts: pts - 7500, dur: 3750, payload });
+        }
+        for i in 0..secs * 90_000 / 2880 {
+            let pts = BASE_PTS + i * 2880;
+            aus.push(Au { pid: bd_clip::AUDIO_PID, kind: Kind::CoreAudio, pts, dts: pts, dur: 2880, payload: vec![0x55; 2560] });
+        }
+        aus.sort_by_key(|a| (a.dts, a.pid));
+        let mut out = Vec::new();
+        let (_, _, stats) = {
+            let mut p = Packetizer::new(&mut out, streams, DEFAULT_CPB_BITS);
+            aus.iter().for_each(|a| p.au(a).unwrap());
+            p.finish().unwrap()
+        };
+        (out, stats)
+    }
+
+    /// (unwrapped ATS, PID, DTS of the PES the packet belongs to (90 kHz), PCR (27 MHz)) per packet.
+    fn timeline(m2ts: &[u8]) -> Vec<(i64, u16, Option<i64>, Option<i64>)> {
+        let stamp = |b: &[u8]| ((b[0] as i64 >> 1 & 7) << 30) | (b[1] as i64) << 22 | (b[2] as i64 >> 1) << 15 | (b[3] as i64) << 7 | b[4] as i64 >> 1;
+        let (mut dts, mut wraps, mut last) = (HashMap::<u16, i64>::new(), 0i64, 0i64);
+        let line = m2ts
+            .chunks(192)
+            .map(|p| {
+                let ats = u32::from_be_bytes(p[..4].try_into().unwrap()) as i64;
+                if ats < last {
+                    wraps += 1 << 30;
+                }
+                last = ats;
+                let t = &p[4..];
+                let pid = (t[1] as u16 & 0x1F) << 8 | t[2] as u16;
+                let start = if t[3] & 0x20 != 0 { 5 + t[4] as usize } else { 4 };
+                if t[1] & 0x40 != 0 && pid != 0 && pid != 0x100 && pid != 0x1F {
+                    let pes = &t[start..];
+                    dts.insert(pid, stamp(&pes[if pes[7] & 0x40 != 0 { 14 } else { 9 }..]));
+                }
+                let pcr = (pid == bd_clip::PCR_PID).then(|| {
+                    let b = &t[6..12];
+                    ((b[0] as i64) << 25 | (b[1] as i64) << 17 | (b[2] as i64) << 9 | (b[3] as i64) << 1 | b[4] as i64 >> 7) * 300 + ((b[4] as i64 & 1) << 8 | b[5] as i64)
+                });
+                (ats + wraps, pid, dts.get(&pid).copied(), pcr)
+            })
+            .collect::<Vec<_>>();
+        // The 30-bit ATS counts from the first PCR's full value.
+        let base = line.iter().find_map(|l| l.3.map(|p| p - l.0)).unwrap();
+        line.into_iter().map(|l| (l.0 + base, l.1, l.2, l.3)).collect()
+    }
+
+    /// Largest number of packets arriving within `window` ticks of 27 MHz.
+    fn max_in_window(ats: &[i64], window: i64) -> usize {
+        let mut from = 0;
+        (0..ats.len())
+            .map(|to| {
+                while ats[to] - ats[from] >= window {
+                    from += 1;
+                }
+                to + 1 - from
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn arrival_schedule_caps_rate_and_meets_dts() {
+        // 900 KB IDR pictures (173 Mbit/s if sent within their own frame time), 40 KB P pictures:
+        // 15.3 Mbit/s on average.
+        let (m2ts, stats) = mux_synthetic(10, 900_000, 40_000);
+        assert_eq!(stats, TStdStats::default());
+        let line = timeline(&m2ts);
+        let ats: Vec<i64> = line.iter().map(|l| l.0).collect();
+        // (a) 48 Mbit/s of 188-byte packets over 42 ms, 100 ms and 1 s (+1 packet for the window's edges).
+        for ms in [42, 100, 1000] {
+            let window = ms * 27_000;
+            let n = max_in_window(&ats, window);
+            assert!(n as i64 <= window / PACKET_TICKS + 1, "{ms} ms: {:.1} Mbit/s", n as f64 * 1504.0 / (ms as f64 * 1000.0));
+            println!("peak over {ms} ms: {:.1} Mbit/s", n as f64 * 1504.0 / (ms as f64 * 1000.0));
+        }
+        // (b) every packet is in by its DTS minus the guard; (c) ATS never fall, PCR = ATS (STC =
+        // ATC) at most 33 ms apart, a PMT at most 56 ms after the last.
+        assert!(ats.windows(2).all(|w| w[1] >= w[0]));
+        let slack = line.iter().filter_map(|&(t, _, dts, _)| dts.map(|d| d * 300 - DTS_GUARD - t)).min().unwrap();
+        assert!(slack >= 0, "a packet arrives {} ms too late", -slack / 27_000);
+        println!("least slack before DTS - guard: {:.1} ms", slack as f64 / 27_000.0);
+        let pcrs: Vec<(i64, i64)> = line.iter().filter_map(|l| l.3.map(|p| (l.0, p))).collect();
+        assert!(pcrs.iter().all(|&(t, p)| p & ATS_MASK as i64 == t & ATS_MASK as i64));
+        assert!(pcrs.windows(2).all(|w| w[1].1 > w[0].1 && w[1].1 - w[0].1 <= PCR_DELTA * 300), "PCR interval");
+        let pmts: Vec<i64> = line.iter().filter(|l| l.1 == bd_clip::PMT_PID).map(|l| l.0).collect();
+        assert!(pmts.windows(2).all(|w| w[1] - w[0] <= PSI_DELTA * 300 + 4 * PACKET_TICKS), "PMT interval");
+    }
+
+    #[test]
+    fn arrival_schedule_reports_content_above_the_rate() {
+        // 400 KB every picture: 77 Mbit/s, above 48 Mbit/s over any window.
+        let (m2ts, over) = mux_synthetic(4, 400_000, 400_000);
+        assert!(over.over_limit + over.late > 0, "{over:?}");
+        println!("77 Mbit/s content: {over:?}");
+        // Still in decode order with rising arrival times, and PCR spacing holds.
+        let line = timeline(&m2ts);
+        assert!(line.windows(2).all(|w| w[1].0 >= w[0].0));
+        let pcrs: Vec<i64> = line.iter().filter_map(|l| l.3).collect();
+        assert!(pcrs.windows(2).all(|w| w[1] > w[0] && w[1] - w[0] <= PCR_DELTA * 300));
+    }
+
+    #[test]
+    fn popup_is_a_preloaded_ig_subclip() {
+        use crate::igs::{self, IgButton, IgMenu, IgObject};
+        let dir = std::env::temp_dir().join(format!("bdmux-popup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bdmv = dir.join("BDMV");
+        // A pop-up with two 300x60 buttons (3 states each) as sub-clip 7.
+        let button = |id: u16, y: u16| IgButton { id, x: 100, y, up: 1, down: 2, left: id, right: id, normal: 3 * (id - 1), selected: 3 * id - 2, activated: 3 * id - 1, auto_action: false, commands: vec![crate::hdmv::link_mk(id as u32 - 1)] };
+        let objects = (0..6).map(|id| IgObject { id, width: 300, height: 60, rle: igs::rle_encode(&[1 + id as u8 % 3; 18_000], 300, 60) }).collect();
+        let ig = IgMenu { width: 1920, height: 1080, frame_rate_code: 6, ui_model: 1, default_selected: Some(1), palette: vec![[16, 128, 128, 0]; 256], buttons: vec![button(1, 800), button(2, 870)], objects, pts: 0 };
+        let sub = mux_popup_subclip(&igs::build_sup(&ig), 7, &bdmv).unwrap();
+        assert_eq!(sub, SubClip { clip: 7, start: (BASE_PTS / 2) as u32, end: (BASE_PTS / 2) as u32 + 45_000 });
+
+        // Sub-clip m2ts: whole 6144-byte units, PMT with the IG PID (0x91), one display set of
+        // ICS (preloaded pop-up: IC byte 0 = 0xC0), PDS, 6 ODS, END.
+        let m2ts = std::fs::read(bdmv.join("STREAM/00007.m2ts")).unwrap();
+        assert_eq!(m2ts.len() % 6144, 0);
+        let ig_pid = bd_clip::IG_PID.to_be_bytes();
+        let pid = |p: &[u8]| (p[5] as u16 & 0x1F) << 8 | p[6] as u16;
+        let pmt = m2ts.chunks(192).find(|p| pid(p) == bd_clip::PMT_PID).unwrap();
+        assert!(pmt.windows(3).any(|w| w == [0x91, 0xE0 | ig_pid[0], ig_pid[1]]));
+        assert!(m2ts.chunks(192).all(|p| [0, bd_clip::PMT_PID, bd_clip::PCR_PID, 0x1F, 0x1FFF, bd_clip::IG_PID].contains(&pid(p))));
+        let types: Vec<u8> = m2ts
+            .chunks(192)
+            .map(|p| &p[4..])
+            .filter(|t| t[1] & 0x40 != 0 && (t[1] as u16 & 0x1F) << 8 | t[2] as u16 == bd_clip::IG_PID)
+            .map(|t| {
+                let pes = &t[if t[3] & 0x20 != 0 { 5 + t[4] as usize } else { 4 }..];
+                let seg = &pes[9 + pes[8] as usize..];
+                if seg[0] == 0x18 {
+                    assert_eq!((seg[3 + 7], seg[3 + 12]), (0x80, 0xC0), "epoch start, stream_model 1 / ui_model 1");
+                }
+                seg[0]
+            })
+            .collect();
+        assert_eq!(types, [0x18, 0x14, 0x15, 0x15, 0x15, 0x15, 0x15, 0x15, 0x80]);
+
+        // Sub-clip CLPI: application_type 5, the IG stream in the program info, CPI length 0.
+        let clpi = std::fs::read(bdmv.join("CLIPINF/00007.clpi")).unwrap();
+        assert_eq!(std::fs::read(bdmv.join("BACKUP/CLIPINF/00007.clpi")).unwrap(), clpi);
+        assert_eq!(&clpi[46..48], &[1, 5]);
+        assert!(clpi.windows(4).any(|w| w == [ig_pid[0], ig_pid[1], 0x15, 0x91]));
+        let at = |k: usize| u32::from_be_bytes(clpi[8 + 4 * k..12 + 4 * k].try_into().unwrap()) as usize;
+        assert_eq!(&clpi[at(2)..at(2) + 4], &[0; 4], "CPI");
+        assert!(!bdmv.join("PLAYLIST/00007.mpls").exists());
+
+        // Title playlist referencing it: STN IG count 1 with a type-2 entry, one SubPath of type 3.
+        let streams = [Stream { pid: bd_clip::VIDEO_PID, codec: Codec::H264, lang: *b"und", attr: 0x61, es_info: vec![] }];
+        let mpls = bd_clip::mpls(&Playlist { clip: 2, start: 27_000_000, end: 27_090_090, marks: &[0.0], still: false, menu: false, streams: &streams, popup: Some(sub) });
+        assert!(mpls.windows(8).any(|w| w == [1, 0, 0, 1, 0, 0, 0, 0]));
+        let entry = [&[9, 2, 0, 0][..], &ig_pid, &[0; 4], &[5, 0x91, b'u', b'n', b'd', 0]].concat();
+        assert!(mpls.windows(entry.len()).any(|w| w == entry));
+        let list = u32::from_be_bytes(mpls[8..12].try_into().unwrap()) as usize;
+        assert_eq!(&mpls[list + 4..list + 10], &[0, 0, 0, 1, 0, 1], "one PlayItem, one SubPath");
+        let item_len = u16::from_be_bytes([mpls[list + 10], mpls[list + 11]]) as usize;
+        let sp = &mpls[list + 12 + item_len..];
+        assert_eq!(u32::from_be_bytes(sp[..4].try_into().unwrap()), 36);
+        assert_eq!(&sp[4..10], &[0, 3, 0, 0, 0, 1], "type 3, not repeated, one SubPlayItem");
+        let mut spi = vec![0, 28];
+        spi.extend(b"00007M2TS");
+        spi.extend([0, 0, 0, 2, 0]);
+        spi.extend(sub.start.to_be_bytes());
+        spi.extend(sub.end.to_be_bytes());
+        spi.extend([0, 0]);
+        spi.extend(0u32.to_be_bytes());
+        assert_eq!(&sp[10..40], &spi[..]);
+        // The PlayList block ends right after the SubPath.
+        assert_eq!(u32::from_be_bytes(mpls[list..list + 4].try_into().unwrap()) as usize, 6 + 2 + item_len + 40);
+
+        // A title muxed with the pop-up: no IG in its own clip, the SubPath in its playlist.
+        let sps = interlaced_sps_nal();
+        let ts: Vec<u8> = (0..100).flat_map(|i| ts_of_aus(&[(i * 1800, field_au((i % 50 == 0).then_some(&sps), i % 50 == 0, 3000))])).collect();
+        let job = MuxJob {
+            mkv: PathBuf::new(),
+            video: VideoSpec { fps: (25, 1), width: 1920, interlaced: true, copy_vbv: None },
+            audio: Vec::new(),
+            subs: Vec::new(),
+            chapters: vec![0.0],
+            number: 2,
+            still: false,
+            menu: false,
+            bdmv: bdmv.clone(),
+            duration_secs: 2.0,
+            popup: Some(sub),
+        };
+        job.mux(ts.as_slice()).unwrap();
+        let title = std::fs::read(bdmv.join("STREAM/00002.m2ts")).unwrap();
+        assert!(title.chunks(192).all(|p| pid(p) != bd_clip::IG_PID));
+        assert!(!title.chunks(192).filter(|p| pid(p) == bd_clip::PMT_PID).any(|p| p.windows(3).any(|w| w == [0x91, 0xE0 | ig_pid[0], ig_pid[1]])));
+        let title_clpi = std::fs::read(bdmv.join("CLIPINF/00002.clpi")).unwrap();
+        assert!(!title_clpi.windows(4).any(|w| w == [ig_pid[0], ig_pid[1], 0x15, 0x91]) && title_clpi[47] == 1);
+        let title_mpls = std::fs::read(bdmv.join("PLAYLIST/00002.mpls")).unwrap();
+        assert!(title_mpls.windows(entry.len()).any(|w| w == entry) && title_mpls.windows(spi.len()).any(|w| w == spi));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

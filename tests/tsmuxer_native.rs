@@ -97,8 +97,10 @@ fn job(c: &Case, dir: &Path) -> MuxJob {
         chapters: c.chapters.to_vec(),
         number: c.number,
         still: false,
+        menu: false,
         bdmv,
         duration_secs: 2.0,
+        popup: None,
     }
 }
 

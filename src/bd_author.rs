@@ -119,8 +119,10 @@ impl BdProject {
             chapters: t.chapters.iter().take(MAX_BD_CHAPTERS).map(|&c| chapter_secs(c)).collect(),
             number,
             still: false,
+            menu: false,
             bdmv: bdmv.to_path_buf(),
             duration_secs: t.duration_secs,
+            popup: None,
         }
     }
 }
@@ -153,8 +155,10 @@ pub fn menu_job(p: MenuJobParams<'_>) -> MuxJob {
         chapters,
         number: p.number,
         still: p.still,
+        menu: true,
         bdmv: p.bdmv.to_path_buf(),
         duration_secs: p.duration_secs,
+        popup: None,
     }
 }
 
