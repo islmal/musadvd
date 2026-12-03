@@ -1132,6 +1132,8 @@ pub struct MuxJob {
     pub number: usize,
     /// The playlist waits forever at its end (menu pages).
     pub still: bool,
+    /// Menu clip: its playlist gets the menu user-operation mask.
+    pub menu: bool,
     /// `BDMV` folder.
     pub bdmv: PathBuf,
     pub duration_secs: f64,
@@ -1294,7 +1296,7 @@ impl MuxJob {
         let frames = ((max_idx_pts - BASE_PTS) as f64 / dur).round() + 1.0;
         let (start, end) = ((BASE_PTS / 2) as u32, ((BASE_PTS as f64 + frames * dur) as i64 / 2) as u32);
         let clip = Clip { streams, packets, start, end, ep };
-        let list = Playlist { clip: n, start, end, marks: &self.chapters, still: self.still, streams: &clip.streams, popup: self.popup };
+        let list = Playlist { clip: n, start, end, marks: &self.chapters, still: self.still, menu: self.menu, streams: &clip.streams, popup: self.popup };
         let (clpi, mpls) = (bd_clip::clpi(&clip), bd_clip::mpls(&list));
         for dir in [self.bdmv.clone(), self.bdmv.join("BACKUP")] {
             std::fs::create_dir_all(dir.join("CLIPINF"))?;
@@ -1774,6 +1776,7 @@ mod tests {
             chapters: Vec::new(),
             number: 0,
             still: false,
+            menu: false,
             bdmv: dir.join("BDMV"),
             duration_secs: 30.0,
             popup: None,
@@ -1952,7 +1955,7 @@ mod tests {
 
         // Title playlist referencing it: STN IG count 1 with a type-2 entry, one SubPath of type 3.
         let streams = [Stream { pid: bd_clip::VIDEO_PID, codec: Codec::H264, lang: *b"und", attr: 0x61, es_info: vec![] }];
-        let mpls = bd_clip::mpls(&Playlist { clip: 2, start: 27_000_000, end: 27_090_090, marks: &[0.0], still: false, streams: &streams, popup: Some(sub) });
+        let mpls = bd_clip::mpls(&Playlist { clip: 2, start: 27_000_000, end: 27_090_090, marks: &[0.0], still: false, menu: false, streams: &streams, popup: Some(sub) });
         assert!(mpls.windows(8).any(|w| w == [1, 0, 0, 1, 0, 0, 0, 0]));
         let entry = [&[9, 2, 0, 0][..], &ig_pid, &[0; 4], &[5, 0x91, b'u', b'n', b'd', 0]].concat();
         assert!(mpls.windows(entry.len()).any(|w| w == entry));
@@ -1968,7 +1971,7 @@ mod tests {
         spi.extend(sub.start.to_be_bytes());
         spi.extend(sub.end.to_be_bytes());
         spi.extend([0, 0]);
-        spi.extend(27_000_000u32.to_be_bytes());
+        spi.extend(0u32.to_be_bytes());
         assert_eq!(&sp[10..40], &spi[..]);
         // The PlayList block ends right after the SubPath.
         assert_eq!(u32::from_be_bytes(mpls[list..list + 4].try_into().unwrap()) as usize, 6 + 2 + item_len + 40);
@@ -1984,6 +1987,7 @@ mod tests {
             chapters: vec![0.0],
             number: 2,
             still: false,
+            menu: false,
             bdmv: bdmv.clone(),
             duration_secs: 2.0,
             popup: Some(sub),

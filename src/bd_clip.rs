@@ -294,6 +294,8 @@ pub struct Playlist<'a> {
     pub marks: &'a [f64],
     /// The item waits forever at its end (menus).
     pub still: bool,
+    /// Menu playlist: carries [`MENU_UO_MASK`].
+    pub menu: bool,
     pub streams: &'a [Stream],
     /// Preloaded pop-up menu: an IG-only sub-clip played along as SubPath type 3.
     pub popup: Option<SubClip>,
@@ -306,6 +308,10 @@ pub struct SubClip {
     pub start: u32,
     pub end: u32,
 }
+
+/// User-operation mask of menu playlists: no chapter/time search, skip, pause, still_off, trick
+/// play or stream changes, so a remote key cannot end the PlayItem of a still menu.
+const MENU_UO_MASK: [u8; 8] = [0x3C, 0xB8, 0x05, 0xFF, 0x40, 0, 0, 0];
 
 fn stream_entry(v: &mut Vec<u8>, s: &Stream) {
     v.push(9);
@@ -331,12 +337,13 @@ fn stream_entry(v: &mut Vec<u8>, s: &Stream) {
 
 /// The `.mpls` file. Chapter marks beyond the clip length are dropped.
 pub fn mpls(p: &Playlist) -> Vec<u8> {
+    let uo = if p.menu { MENU_UO_MASK } else { [0u8; 8] };
     let mut v = b"MPLS0200".to_vec();
     v.extend([0u8; 32]);
     block32(&mut v, |v| {
         v.extend([0, 1]); // playback type: sequential
         be16(v, 0);
-        v.extend([0u8; 8]); // UO mask
+        v.extend(uo); // UO mask
         be16(v, 0x4000); // audio_mix_app_flag
     });
     pad2(&mut v);
@@ -352,7 +359,7 @@ pub fn mpls(p: &Playlist) -> Vec<u8> {
         v.push(0); // ref_to_STC_id
         be32(v, p.start);
         be32(v, p.end);
-        v.extend([0u8; 8]); // UO mask
+        v.extend(uo); // UO mask
         v.push(0); // PlayItem_random_access_flag
         // still_mode 2 = infinite (1 = timed, where still_time 0 is illegal and the PS4 ends the item).
         v.push(if p.still { 2 } else { 0 });
@@ -397,7 +404,7 @@ pub fn mpls(p: &Playlist) -> Vec<u8> {
                 be32(v, sc.start);
                 be32(v, sc.end);
                 be16(v, 0); // sync_PlayItem_id
-                be32(v, p.start); // sync_start_PTS_of_PlayItem
+                be32(v, 0); // sync_start_PTS_of_PlayItem: sync fields only apply to sub-path types 4/5/7, 0 for an Out-of-Mux IG (type 3)
                 let len = v.len() - at - 2;
                 v[at..at + 2].copy_from_slice(&(len as u16).to_be_bytes());
             });
@@ -449,7 +456,7 @@ mod tests {
     #[test]
     fn playlist_matches_tsmuxer() {
         let streams = [video(), audio()];
-        let p = Playlist { clip: 0, start: 27_000_000, end: 27_090_090, marks: &[0.0, 1.0], still: false, streams: &streams, popup: None };
+        let p = Playlist { clip: 0, start: 27_000_000, end: 27_090_090, marks: &[0.0, 1.0], still: false, menu: false, streams: &streams, popup: None };
         let want = unhex(MPLS);
         let got = mpls(&p);
         assert_eq!(got.len(), want.len());
@@ -483,7 +490,7 @@ mod tests {
             Stream { pid: AUDIO_PID, codec: Codec::Ac3, lang: *b"eng", attr: 0x31, es_info: vec![] },
             Stream { pid: IG_PID, codec: Codec::Ig, lang: *b"eng", attr: 0, es_info: vec![] },
         ];
-        let p = Playlist { clip: 0, start: 27_000_000, end: 27_090_090, marks: &[], still: true, streams: &streams, popup: None };
+        let p = Playlist { clip: 0, start: 27_000_000, end: 27_090_090, marks: &[], still: true, menu: false, streams: &streams, popup: None };
         let want = unhex("4d504c53303230300000003a000000a60000000000000000000000000000000000000000000000000000000e000100000000000000000000400000000068000000010000006030303030304d325453000100019bfcc0019d5caa000000000000000000020000003e000001010001000000000000000009011011000000000000051b5100000009011100000000000000058131656e67090114000000000000000591656e670000000010000100010000019bfcc0ffff00000000");
         assert_eq!(hex(&mpls(&p)), hex(&want));
     }
@@ -491,7 +498,7 @@ mod tests {
     #[test]
     fn chapters_beyond_end_keep_one_entry_mark() {
         let streams = [video()];
-        let p = Playlist { clip: 0, start: 27_000_000, end: 27_090_090, marks: &[100.0, 200.0], still: false, streams: &streams, popup: None };
+        let p = Playlist { clip: 0, start: 27_000_000, end: 27_090_090, marks: &[100.0, 200.0], still: false, menu: false, streams: &streams, popup: None };
         let v = mpls(&p);
         let n = v.len();
         assert_eq!(u16::from_be_bytes([v[n - 16], v[n - 15]]), 1, "mark count");
@@ -517,7 +524,7 @@ mod tests {
             Stream { pid: AUDIO_PID, codec: Codec::DtsHdMa, lang: *b"eng", attr: 0x64, es_info: vec![] },
             Stream { pid: AUDIO_PID + 1, codec: Codec::DtsHdHr, lang: *b"deu", attr: 0x61, es_info: vec![] },
         ];
-        let p = Playlist { clip: 0, start: 27_000_000, end: 27_090_090, marks: &[0.0], still: false, streams: &streams, popup: None };
+        let p = Playlist { clip: 0, start: 27_000_000, end: 27_090_090, marks: &[0.0], still: false, menu: false, streams: &streams, popup: None };
         let m = mpls(&p);
         // STN audio count = 2, and stream_entry coding bytes 0x86 (attr 0x64, "eng") and 0x85 (attr 0x61, "deu") appear.
         assert!(m.windows(5).any(|w| w == [0x86, 0x64, b'e', b'n', b'g']));
@@ -525,5 +532,22 @@ mod tests {
         let c = clpi(&Clip { streams: streams.to_vec(), packets: 100, start: 27_000_000, end: 27_090_090, ep: vec![] });
         assert!(c.windows(5).any(|w| w == [0x86, 0x64, b'e', b'n', b'g']));
         assert!(c.windows(5).any(|w| w == [0x85, 0x61, b'd', b'e', b'u']));
+    }
+
+    #[test]
+    fn menu_mask_and_zero_popup_sync() {
+        let streams = [video()];
+        let mut p = Playlist { clip: 0, start: 27_000_000, end: 27_090_090, marks: &[0.0], still: true, menu: true, streams: &streams, popup: None };
+        let mask = [0x3C, 0xB8, 0x05, 0xFF, 0x40, 0, 0, 0];
+        let count = |m: &[u8], pat: &[u8; 8]| m.windows(8).filter(|w| w == pat).count();
+        // AppInfo and the one PlayItem.
+        assert_eq!(count(&mpls(&p), &mask), 2);
+        p.menu = false;
+        assert_eq!(count(&mpls(&p), &mask), 0, "title playlists keep zero masks");
+        p.popup = Some(SubClip { clip: 7, start: 27_000_000, end: 27_000_001 });
+        let m = mpls(&p);
+        // SubPlayItem ends with sync_PlayItem_id (2) and sync_start_PTS (4), all zero, then the marks.
+        let marks = u32::from_be_bytes(m[12..16].try_into().unwrap()) as usize;
+        assert_eq!(&m[marks - 6..marks], &[0u8; 6]);
     }
 }

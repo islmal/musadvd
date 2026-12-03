@@ -81,6 +81,7 @@ fn large_cue_muxes_into_bdmv() {
         chapters: vec![0.0],
         number: 0,
         still: false,
+        menu: false,
         bdmv: bdmv.clone(),
         duration_secs: 2.0,
         popup: None,
